@@ -7,7 +7,6 @@ the plugin starts a program only when both agree.
 
 - Put the address of the releases into `plugin/RELEASES`, for example
   `https://github.com/OWNER/suave-connect/releases`. Until it is there, the plugin runs only what `./build.sh` made.
-- Add a `LICENSE` and name it in the README.
 - Say in the README how to install the plugin from GitHub.
 - Turn on two-factor sign-in with a hardware key, and allow no long-lived tokens.
 - Protect the default branch and the tags `v*`: signed commits and tags only, no force pushes, no deletions.

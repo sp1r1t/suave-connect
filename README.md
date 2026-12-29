@@ -84,4 +84,5 @@ search for longer: `go test -run '^$' -fuzz '^FuzzPhoneAnswer$' -fuzztime 20m -f
 
 ## Licence
 
-The programs contain parts of Go, see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+suave-connect is free software under the [GNU Affero General Public License 3.0](LICENSE), like Suave. The programs contain
+parts of Go, see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).

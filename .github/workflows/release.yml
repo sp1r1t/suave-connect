@@ -30,4 +30,4 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag plugin/bin/suave-connect-* plugin/SHA256SUMS THIRD-PARTY-NOTICES
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag plugin/bin/suave-connect-* plugin/SHA256SUMS LICENSE THIRD-PARTY-NOTICES
