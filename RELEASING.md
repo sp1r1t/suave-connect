@@ -5,9 +5,7 @@ the plugin starts a program only when both agree.
 
 ## Once, when the repository is made
 
-- Put the address of the releases into `plugin/RELEASES`, for example
-  `https://github.com/OWNER/suave-connect/releases`. Until it is there, the plugin runs only what `./build.sh` made.
-- Say in the README how to install the plugin from GitHub.
+- `plugin/RELEASES` holds the address of the releases. Without it, the plugin runs only what `./build.sh` made.
 - Turn on two-factor sign-in with a hardware key, and allow no long-lived tokens.
 - Protect the default branch and the tags `v*`: signed commits and tags only, no force pushes, no deletions.
 - Turn on immutable releases.
@@ -21,6 +19,6 @@ the plugin starts a program only when both agree.
 3. Make a signed tag, `git tag -s v0.4.0`, and push it.
 4. The workflow builds the programs again from the tag. It publishes them only if they are the ones in `SHA256SUMS`, with an
    attestation that says which workflow built them from which commit.
-5. Check it as a user would: `gh attestation verify suave-connect-linux-amd64 --repo OWNER/suave-connect`, and install the
+5. Check it as a user would: `gh attestation verify suave-connect-linux-amd64 --repo sp1r1t/suave-connect`, and install the
    plugin on a computer that has never had it.
 6. Point the marketplace at the new tag.

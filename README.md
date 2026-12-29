@@ -6,6 +6,36 @@ question mark on the period key when I hold it", "why does a second tap on Space
 suave-connect is the small program in between. Your assistant starts it by itself. It finds your phone in your home
 network and passes the assistant's questions on, encrypted.
 
+**Not for everybody yet:** the part of Suave that this program talks to is still in development and in no released version.
+suave-connect has been used on Linux; the programs for macOS and Windows are built and not tried yet.
+
+## Install it
+
+Claude Code, in a terminal:
+
+```sh
+claude plugin marketplace add sp1r1t/suave-connect
+claude plugin install suave-connect@suave
+```
+
+In a session that is already open, run `/reload-plugins`. On Windows, Claude Code needs Git Bash to start the plugin.
+
+Any other assistant on your computer that supports MCP: download the program for your computer from the
+[latest release](https://github.com/sp1r1t/suave-connect/releases/latest) and add it to the assistant as a server that is
+started with a command (stdio). It needs no arguments. On Linux and macOS, make it executable first. Many assistants take a
+configuration like this:
+
+```json
+{
+  "mcpServers": {
+    "suave": { "command": "/path/to/suave-connect-linux-amd64" }
+  }
+}
+```
+
+An assistant that runs somewhere else, such as a chat in the browser, cannot start a program on your computer and cannot
+use this one.
+
 ## Connect your phone
 
 1. In Suave, open **Connect an assistant**. Switch on **Let an assistant connect** and **Home network**.
@@ -26,28 +56,18 @@ reads, on a web page for example, could try to make it connect somebody else's d
 You need [Go](https://go.dev). `./build.sh` makes the program for Linux, macOS and Windows in `plugin/bin`. It uses the
 exact Go version named in `go.mod` and none of your own Go settings, so everybody gets the same files, byte by byte.
 
-Claude Code, from this folder:
-
-```sh
-claude plugin marketplace add ./
-claude plugin install suave-connect@suave
-```
-
-In a session that is already open, run `/reload-plugins`.
-
-Any other assistant that supports MCP: add the program for your computer from `plugin/bin` as a server that is started
-with a command. It needs no arguments.
+To use what you built in Claude Code, install the plugin from this folder with `claude plugin marketplace add ./`. It
+starts the program in `plugin/bin` and downloads nothing.
 
 ## Check what you run
 
 `plugin/SHA256SUMS` names the programs of this version by their checksums, and the plugin compares at every start.
 `./build.sh --check` builds them from the source and tells you whether they are the same. How a version is published is in
-[RELEASING.md](RELEASING.md).
+[RELEASING.md](RELEASING.md). To see which source a downloaded program was built from:
+`gh attestation verify suave-connect-linux-amd64 --repo sp1r1t/suave-connect`.
 
 This protects you when somebody changes a program that was published. It does not when somebody takes over the whole
 repository, because the checksums are in it.
-
-On Windows, Claude Code needs Git Bash to start the plugin.
 
 ## What it can and cannot do
 
