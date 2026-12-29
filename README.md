@@ -69,3 +69,6 @@ it holds on to the whole certificate, and sends its key to nothing else.
 ## Tests
 
 `go test ./...`
+
+The tests in `fuzz_test.go` feed damaged and random input to everything the program reads from others. To let one of them
+search for longer: `go test -run '^$' -fuzz '^FuzzPhoneAnswer$' -fuzztime 20m`
