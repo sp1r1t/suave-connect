@@ -1,16 +1,48 @@
 #!/bin/sh
-# Starts the program for this computer.
+# Starts the program for this computer. It comes from the release of exactly this version and has to be
+# the one SHA256SUMS names, which is checked at every start.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+fail() { echo "suave-connect: $1" >&2; exit 1; }
 case "$(uname -s)" in
   Linux) system=linux ;;
   Darwin) system=darwin ;;
   MINGW* | MSYS* | CYGWIN*) system=windows ;;
-  *) echo "suave-connect does not run on $(uname -s)" >&2; exit 1 ;;
+  *) fail "does not run on $(uname -s)" ;;
 esac
 case "$(uname -m)" in
   x86_64 | amd64) kind=amd64 ;;
   aarch64 | arm64) kind=arm64 ;;
-  *) echo "suave-connect does not run on $(uname -m)" >&2; exit 1 ;;
+  *) fail "does not run on $(uname -m)" ;;
 esac
-end=
-[ "$system" = windows ] && end=.exe
-exec "$(dirname "$0")/bin/suave-connect-$system-$kind$end" "$@"
+name=suave-connect-$system-$kind
+[ "$system" = windows ] && name=$name.exe
+
+wanted=$(sed -n "s/^\([0-9a-f]*\)  $name\$/\1/p" "$here/SHA256SUMS")
+[ -n "$wanted" ] || fail "SHA256SUMS does not name $name"
+sum() {
+  if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1
+}
+
+# Built from this folder with ./build.sh, it is here already.
+program=$here/bin/$name
+if [ ! -f "$program" ]; then
+  version=$(sed -n 's/.*"version": "\(.*\)".*/\1/p' "$here/.claude-plugin/plugin.json")
+  source=$(cat "$here/RELEASES" 2> /dev/null) || fail "run ./build.sh first"
+  folder=${XDG_CACHE_HOME:-$HOME/.cache}/suave-connect/$version
+  program=$folder/$name
+  if [ ! -f "$program" ]; then
+    mkdir -p "$folder"
+    part=$(mktemp "$folder/part-XXXXXX")
+    trap 'rm -f "$part"' EXIT
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      --max-time 120 -o "$part" "$source/download/v$version/$name" ||
+      fail "could not be downloaded"
+    [ "$(sum "$part")" = "$wanted" ] || fail "the download is not the program it should be"
+    chmod 700 "$part"
+    mv "$part" "$program"
+    trap - EXIT
+  fi
+fi
+[ "$(sum "$program")" = "$wanted" ] || fail "$program was changed; delete it to get it again"
+exec "$program" "$@"

@@ -85,6 +85,8 @@ func startPairing(ctx context.Context, address, code, computer string) (*pairing
 		return nil, errors.New("the phone's answer could not be read")
 	}
 	p.request = asked["request"]
+	// From here on only the very certificate the digits are made from.
+	p.client = client(p.certificate, nil)
 	certificate, _ := hex.DecodeString(p.certificate)
 	p.digits = digits(certificate, nonce, phone)
 	_, err = p.step(ctx, map[string]string{

@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -476,5 +477,99 @@ func TestAnswersInTheNetworkAreRead(t *testing.T) {
 	}
 	if r.addresses("ffffffffffffffff") != nil || len(r.incomplete()) != 0 {
 		t.Fatal(r)
+	}
+}
+
+func TestAnAssistantCannotPutAnotherDeviceInThePhonesPlace(t *testing.T) {
+	p, other := newPhone(t), newPhone(t)
+	a, store := connected(t, p, nobody)
+	other.answer = "allowed"
+	other.key = "other-key"
+	text, failed := a.tool("connect_phone", other.sentence())
+	contains(t, text, "forget")
+	if !failed || store.phone().Key != p.key {
+		t.Fatal("the phone was replaced")
+	}
+	// The same phone again is fine: the user may have removed this computer there.
+	if text, failed := a.tool("connect_phone", p.sentence()); failed {
+		t.Fatal(text)
+	}
+	if known, err := store.forget(); !known || err != nil {
+		t.Fatal(known, err)
+	}
+	if text, failed := a.tool("connect_phone", other.sentence()); failed {
+		t.Fatal(text)
+	}
+}
+
+func TestOnlyAddressesInTheHomeNetworkAreTried(t *testing.T) {
+	a, _ := start(t, newStore(t), nobody)
+	for _, address := range []string{"8.8.8.8:47392", "example.org:443", "[2001:db8::1]:47392", "0.0.0.0:1"} {
+		text, failed := a.tool("connect_phone", map[string]any{"address": address, "code": strings.Repeat("ab", 10)})
+		contains(t, text, "home network")
+		if !failed {
+			t.Fatal(address)
+		}
+	}
+}
+
+func TestThePhoneIsFoundBehindAFalseOne(t *testing.T) {
+	p, other := newPhone(t), newPhone(t)
+	a, _ := start(t, newStore(t), func(context.Context, string) []string {
+		return []string{other.address(), p.address()}
+	})
+	if text, failed := a.tool("connect_phone", map[string]any{"code": p.code()}); failed {
+		t.Fatal(text)
+	}
+}
+
+func TestSeveralProgramsKeepOneFile(t *testing.T) {
+	older := newStore(t)
+	kept := Phone{Address: "192.168.1.2:1", Certificate: strings.Repeat("ab", 32), Key: "old"}
+	older.setPhone(kept)
+	newer, err := openStoreAt(older.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept.Key = "new"
+	newer.setPhone(kept)
+	older.change("old", func(p *Phone) { p.Address = "192.168.1.3:1" })
+	if p := older.phone(); p.Key != "new" || p.Address != "192.168.1.2:1" {
+		t.Fatal(p)
+	}
+	var all sync.WaitGroup
+	for i := range 20 {
+		all.Go(func() {
+			s, err := openStoreAt(older.path)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			s.change("new", func(p *Phone) { p.Instructions += string(rune('a' + i)) })
+		})
+	}
+	all.Wait()
+	if got := older.phone().Instructions; len(got) != 20 {
+		t.Fatal(got)
+	}
+}
+
+func TestADamagedFileIsNamed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "phone.json")
+	for _, text := range []string{"{", `{"computer":"x","phone":{"certificate":"abcd","key":"k"}}`} {
+		os.WriteFile(path, []byte(text), 0o600)
+		if _, err := openStoreAt(path); err == nil || !strings.Contains(err.Error(), "damaged") {
+			t.Fatal(text, err)
+		}
+	}
+}
+
+func TestASearchDoesNotGrowWithoutEnd(t *testing.T) {
+	r := records{}
+	for i := range 1000 {
+		r.of(dnsmessage.MustNewName("x" + strconv.Itoa(i) + "." + service))
+	}
+	if len(r) != mostPhones {
+		t.Fatal(len(r))
 	}
 }

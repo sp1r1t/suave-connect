@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // Kept is what this computer remembers. The key in it opens the phone's setup, so only the user can
@@ -31,6 +33,8 @@ type Phone struct {
 	Instructions string          `json:"instructions,omitempty"`
 }
 
+// Store is the file this computer remembers in. Several assistants run at once, each with a program of
+// its own, so the file is read again before every use and changed only under a lock.
 type Store struct {
 	path string
 	mu   sync.Mutex
@@ -47,21 +51,80 @@ func openStore() (*Store, error) {
 
 func openStoreAt(path string) (*Store, error) {
 	s := &Store{path: path}
-	data, err := os.ReadFile(path)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-	case err != nil:
+	if err := s.read(); err != nil {
 		return nil, err
-	default:
-		if err := json.Unmarshal(data, &s.kept); err != nil {
-			return nil, errors.New(path + " is damaged; delete it and connect the phone again")
-		}
+	}
+	if s.kept.Computer != "" {
+		return s, nil
+	}
+	return s, s.update(func(*Kept) bool { return true })
+}
+
+// read takes over what the file holds; without a file, nothing is known yet.
+func (s *Store) read() error {
+	data, err := os.ReadFile(s.path)
+	if errors.Is(err, fs.ErrNotExist) {
+		s.kept.Phone = nil
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var kept Kept
+	if json.Unmarshal(data, &kept) != nil || kept.Phone != nil && !isCertificate(kept.Phone.Certificate) {
+		return errors.New(s.path + " is damaged; delete it and connect the phone again")
+	}
+	s.kept = kept
+	return nil
+}
+
+func isCertificate(text string) bool {
+	data, err := hex.DecodeString(text)
+	return err == nil && len(data) == sha256.Size
+}
+
+// update reads the file, lets edit change what it holds, and writes it when edit says so.
+func (s *Store) update(edit func(*Kept) bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+		return err
+	}
+	unlock, err := lock(s.path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.read(); err != nil {
+		return err
+	}
+	if !edit(&s.kept) {
+		return nil
 	}
 	if s.kept.Computer == "" {
 		s.kept.Computer = hex.EncodeToString(random(16))
-		return s, s.write()
 	}
-	return s, nil
+	return s.write()
+}
+
+// lock waits for a moment until no other program changes the file. A lock somebody left behind by
+// ending in the middle does not count for long.
+func lock(path string) (func(), error) {
+	for end := time.Now().Add(5 * time.Second); ; {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			file.Close()
+			return func() { os.Remove(path) }, nil
+		}
+		if info, gone := os.Stat(path); gone == nil && time.Since(info.ModTime()) > 3*time.Second {
+			os.Remove(path)
+			continue
+		}
+		if time.Now().After(end) {
+			return nil, err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func (s *Store) computer() string {
@@ -74,6 +137,8 @@ func (s *Store) computer() string {
 func (s *Store) phone() *Phone {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Unreadable just now, what was known before still holds.
+	_ = s.read()
 	if s.kept.Phone == nil {
 		return nil
 	}
@@ -82,21 +147,32 @@ func (s *Store) phone() *Phone {
 }
 
 func (s *Store) setPhone(p Phone) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.kept.Phone = &p
-	return s.write()
+	return s.update(func(kept *Kept) bool {
+		kept.Phone = &p
+		return true
+	})
+}
+
+// forget makes room for another phone; whether there was one.
+func (s *Store) forget() (known bool, err error) {
+	err = s.update(func(kept *Kept) bool {
+		known = kept.Phone != nil
+		kept.Phone = nil
+		return known
+	})
+	return known, err
 }
 
 // change edits the phone with this key; another one that was connected meanwhile stays as it is.
 func (s *Store) change(key string, edit func(*Phone)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.kept.Phone != nil && s.kept.Phone.Key == key {
-		edit(s.kept.Phone)
-		// What could not be written is learned from the phone again next time.
-		_ = s.write()
-	}
+	// What could not be written is learned from the phone again next time.
+	_ = s.update(func(kept *Kept) bool {
+		if kept.Phone == nil || kept.Phone.Key != key {
+			return false
+		}
+		edit(kept.Phone)
+		return true
+	})
 }
 
 func (s *Store) write() error {
@@ -104,13 +180,9 @@ func (s *Store) write() error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	// Several assistants can run at once: each writes a file of its own and moves it into place.
-	// CreateTemp makes it readable for the user only.
-	file, err := os.CreateTemp(dir, "phone-*.tmp")
+	// Written beside it and moved into place, so nobody reads half of it. CreateTemp makes it
+	// readable for the user only.
+	file, err := os.CreateTemp(filepath.Dir(s.path), "phone-*.tmp")
 	if err != nil {
 		return err
 	}

@@ -14,6 +14,9 @@ import (
 const (
 	service    = "_suave._tcp.local."
 	searchTime = 3 * time.Second
+	othersTime = 400 * time.Millisecond
+	// mostPhones is how many are remembered in one search, whatever the network sends.
+	mostPhones = 64
 )
 
 var multicast = &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
@@ -100,8 +103,12 @@ func findPhones(ctx context.Context, id string) []string {
 	send(everybody)
 
 	seen := records{}
+	// The first to answer need not be the phone, so others get a moment as well.
+	var enough <-chan time.Time
 	for {
 		select {
+		case <-enough:
+			return seen.addresses(id)
 		case <-ctx.Done():
 			return seen.addresses(id)
 		case <-again.C:
@@ -111,8 +118,8 @@ func findPhones(ctx context.Context, id string) []string {
 			}
 		case p := <-packets:
 			seen.read(p.from, p.data)
-			if found := seen.addresses(id); len(found) > 0 {
-				return found
+			if enough == nil && len(seen.addresses(id)) > 0 {
+				enough = time.After(othersTime)
 			}
 		}
 	}
@@ -131,6 +138,9 @@ type records map[string]*record
 func (r records) of(name dnsmessage.Name) *record {
 	key := strings.ToLower(name.String())
 	if !strings.HasSuffix(key, "."+service) {
+		return nil
+	}
+	if r[key] == nil && len(r) >= mostPhones {
 		return nil
 	}
 	if r[key] == nil {

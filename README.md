@@ -12,11 +12,16 @@ network and passes the assistant's questions on, encrypted.
 2. Tap **Add a computer**, copy the sentence you see, and give it to your assistant within ten minutes.
 3. Your assistant shows six digits, and so does your phone. When they are the same, tap **Allow**.
 
-You do this once. If your phone gets another address later, suave-connect finds it again.
+You do this once. If your phone gets another address later, suave-connect looks for it in your network.
+
+To connect another phone, or the same one after you installed Suave anew, first run the program with `forget` in a
+terminal. Your assistant tells you the exact command. It cannot do this for you with its tools, so a text it was fooled
+by cannot make it talk to somebody else's device.
 
 ## Build it
 
-You need [Go](https://go.dev). `./build.sh` makes the program for Linux, macOS and Windows in `plugin/bin`.
+You need [Go](https://go.dev). `./build.sh` makes the program for Linux, macOS and Windows in `plugin/bin`. It uses the
+exact Go version named in `go.mod`, so everybody gets the same files, byte by byte.
 
 Claude Code, from this folder:
 
@@ -30,11 +35,22 @@ In a session that is already open, run `/reload-plugins`.
 Any other assistant that supports MCP: add the program for your computer from `plugin/bin` as a server that is started
 with a command. It needs no arguments.
 
+## Check what you run
+
+`plugin/SHA256SUMS` names the programs of this version by their checksums, and the plugin compares at every start.
+`./build.sh --check` builds them from the source and tells you whether they are the same. How a version is published is in
+[RELEASING.md](RELEASING.md).
+
+On Windows, Claude Code needs Git Bash to start the plugin.
+
 ## What it can and cannot do
 
 - It sees how your keyboard is set up: your Boards, your Library and the settings. It never gets anything you type,
-  copy or dictate, because Suave does not hand that out.
+  copy or dictate, because Suave does not hand that out. A key that pastes into the assistant's chat would, so Suave asks
+  you on the phone before an assistant makes a key or macro that copies, pastes or dictates.
 - Everything it changes is listed in Suave under **Changes**, where you can restore how it was.
+- On your computer it keeps one file, looks for your phone in your network, and talks to your phone. It starts no other
+  programs and connects only to addresses inside your own network.
 - The key your phone gives this computer is in `suave-connect/phone.json` in your user configuration folder, readable
   for you only. To take it back, tap the computer in Suave and remove it.
 
@@ -43,7 +59,8 @@ with a command. It needs no arguments.
 The phone has a certificate of its own, made on the phone, and the connection is encrypted with it (TLS). No authority
 vouches for that certificate; you do, by comparing the digits. They are made from the certificate as each side sees it
 and from a random number of each side. The computer fixes its number before it learns the phone's. Somebody between the
-two has one guess in a million, and you would see different digits.
+two would show you different digits. After one tap on Add a computer, three requests are possible, each with one chance in
+a million.
 
 The sentence you copy carries a code, the beginning of the certificate's fingerprint. suave-connect speaks to a phone
 with that code and to nothing else, so something in the network that poses as your phone is not even asked. From then on
