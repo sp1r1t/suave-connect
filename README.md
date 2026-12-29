@@ -11,30 +11,29 @@ suave-connect has been used on Linux; the programs for macOS and Windows are bui
 
 ## Install it
 
-Claude Code, in a terminal:
+Give this to your assistant:
+
+```text
+Install suave-connect from https://github.com/sp1r1t/suave-connect
+```
+
+Assistants: follow [INSTALL.md](INSTALL.md).
+
+Or do it yourself. Claude Code, in a terminal:
 
 ```sh
 claude plugin marketplace add sp1r1t/suave-connect
 claude plugin install suave-connect@suave
 ```
 
-In a session that is already open, run `/reload-plugins`. On Windows, Claude Code needs Git Bash to start the plugin.
+Codex, on Linux and macOS:
 
-Any other assistant on your computer that supports MCP: download the program for your computer from the
-[latest release](https://github.com/sp1r1t/suave-connect/releases/latest) and add it to the assistant as a server that is
-started with a command (stdio). It needs no arguments. On Linux and macOS, make it executable first. Many assistants take a
-configuration like this:
-
-```json
-{
-  "mcpServers": {
-    "suave": { "command": "/path/to/suave-connect-linux-amd64" }
-  }
-}
+```sh
+codex plugin marketplace add sp1r1t/suave-connect
+codex plugin add suave-connect@suave
 ```
 
-An assistant that runs somewhere else, such as a chat in the browser, cannot start a program on your computer and cannot
-use this one.
+Cursor and every other assistant that runs on your computer and supports MCP: see [INSTALL.md](INSTALL.md).
 
 ## Connect your phone
 

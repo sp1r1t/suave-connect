@@ -19,9 +19,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: The tag is the version in the plugin
+      - name: The tag is the version in the plugin, for Claude Code and for Codex
         run: |
-          grep -qF "\"version\": \"${GITHUB_REF_NAME#v}\"" plugin/.claude-plugin/plugin.json
+          for file in plugin/.claude-plugin/plugin.json plugin/.codex-plugin/plugin.json; do
+            grep -qF "\"version\": \"${GITHUB_REF_NAME#v}\"" "$file"
+          done
       - run: go vet ./... && go test ./...
       - name: Build, and compare with plugin/SHA256SUMS
         run: ./build.sh --check

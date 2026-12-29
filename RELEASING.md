@@ -14,7 +14,7 @@ the plugin starts a program only when both agree.
 
 ## Each version
 
-1. Raise `version` in `plugin/.claude-plugin/plugin.json`.
+1. Raise `version` in `plugin/.claude-plugin/plugin.json` and `plugin/.codex-plugin/plugin.json`.
 2. Run `go test ./...`, then `./build.sh`, which writes `plugin/SHA256SUMS`. Commit both, signed.
 3. Make a signed tag, `git tag -s v0.4.1`, and push it.
 4. The workflow builds the programs again from the tag. It publishes them only if they are the ones in `SHA256SUMS`, with an
