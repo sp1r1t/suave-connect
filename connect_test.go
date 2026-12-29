@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -465,7 +466,7 @@ func TestAnswersInTheNetworkAreRead(t *testing.T) {
 		{Header: header(kind), Body: &dnsmessage.PTRResource{PTR: name}},
 		{Header: header(dnsmessage.MustNewName("printer._ipp._tcp.local.")), Body: &dnsmessage.SRVResource{Port: 1, Target: kind}},
 	}}))
-	if len(r) != 1 || len(r.incomplete()) != 1 || r.addresses("0123456789abcdef") != nil {
+	if len(r[from.String()]) != 1 || len(r.incomplete()) != 1 || r.addresses("0123456789abcdef") != nil {
 		t.Fatal(r)
 	}
 	r.read(from, pack(dnsmessage.Message{Additionals: []dnsmessage.Resource{
@@ -566,10 +567,92 @@ func TestADamagedFileIsNamed(t *testing.T) {
 
 func TestASearchDoesNotGrowWithoutEnd(t *testing.T) {
 	r := records{}
-	for i := range 1000 {
-		r.of(dnsmessage.MustNewName("x" + strconv.Itoa(i) + "." + service))
+	for i := range 3000 {
+		from := net.IPv4(10, 0, byte(i>>8), byte(i))
+		for j := range 20 {
+			r.of(from, dnsmessage.MustNewName("x"+strconv.Itoa(j)+"."+service))
+		}
 	}
-	if len(r) != mostPhones {
-		t.Fatal(len(r))
+	if len(r) != mostSenders || len(r["10.0.0.7"]) != mostNames || len(r.incomplete()) != mostAsked {
+		t.Fatal(len(r), len(r["10.0.0.7"]), len(r.incomplete()))
+	}
+}
+
+// claim is an answer to the search in which a device says it is the phone with this id.
+func claim(t *testing.T, called, id string, port uint16) []byte {
+	t.Helper()
+	header := dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName(called + "." + service), Class: dnsmessage.ClassINET}
+	m := dnsmessage.Message{Header: dnsmessage.Header{Response: true}, Answers: []dnsmessage.Resource{
+		{Header: header, Body: &dnsmessage.SRVResource{Port: port, Target: header.Name}},
+		{Header: header, Body: &dnsmessage.TXTResource{TXT: []string{"id=" + id}}},
+	}}
+	data, err := m.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestAnotherDeviceCannotHideThePhone(t *testing.T) {
+	const id = "0123456789abcdef"
+	phone, other := net.IPv4(192, 168, 1, 20), net.IPv4(192, 168, 1, 66)
+	r := records{}
+	for i := range 100 {
+		r.read(other, claim(t, "Suave "+strconv.Itoa(i), id, 1))
+	}
+	r.read(phone, claim(t, "Suave real", id, 47392))
+	r.read(other, claim(t, "Suave real", id, 1))
+	if !slices.Contains(r.addresses(id), "192.168.1.20:47392") {
+		t.Fatal(r.addresses(id))
+	}
+	// What comes from outside the home network is not listened to.
+	r = records{}
+	r.read(net.IPv4(8, 8, 8, 8), claim(t, "Suave far", id, 443))
+	if len(r) != 0 {
+		t.Fatal(r.addresses(id))
+	}
+}
+
+func TestFalseAddressesDoNotHoldUpTheSearch(t *testing.T) {
+	p := newPhone(t)
+	// They take the connection and never say a word.
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	candidates := slices.Repeat([]string{silent.Addr().String()}, 20)
+	began := time.Now()
+	if got := locate(context.Background(), append(candidates, p.address()), p.code()); got != p.address() {
+		t.Fatal(got)
+	}
+	if took := time.Since(began); took > reachTime {
+		t.Fatal(took)
+	}
+	if got := locate(context.Background(), nil, p.code()); got != "" {
+		t.Fatal(got)
+	}
+}
+
+func TestAPhoneConnectedMeanwhileStays(t *testing.T) {
+	p, other := newPhone(t), newPhone(t)
+	store := newStore(t)
+	a, _ := start(t, store, nobody)
+	if text, failed := a.tool("connect_phone", other.sentence()); failed {
+		t.Fatal(text)
+	}
+	// Another session of the assistant connects the user's phone.
+	session, err := openStoreAt(store.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.setPhone(Phone{Address: p.address(), Certificate: hex.EncodeToString(p.certificate), Key: p.key}); err != nil {
+		t.Fatal(err)
+	}
+	other.set(func() { other.answer, other.key = "allowed", "other-key" })
+	text, failed := a.tool("finish_connecting", nil)
+	contains(t, text, "forget")
+	if !failed || session.phone().Key != p.key {
+		t.Fatal("the phone was replaced")
 	}
 }

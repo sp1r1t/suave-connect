@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -146,11 +147,23 @@ func (s *Store) phone() *Phone {
 	return &p
 }
 
+var errPhoneKept = errors.New("another phone is connected")
+
+// setPhone keeps the phone that was just connected. It never takes the place of another one: only
+// forget makes room, and that is the user's.
 func (s *Store) setPhone(p Phone) error {
-	return s.update(func(kept *Kept) bool {
-		kept.Phone = &p
-		return true
+	other := false
+	err := s.update(func(kept *Kept) bool {
+		other = kept.Phone != nil && !strings.EqualFold(kept.Phone.Certificate, p.Certificate)
+		if !other {
+			kept.Phone = &p
+		}
+		return !other
 	})
+	if err == nil && other {
+		return errPhoneKept
+	}
+	return err
 }
 
 // forget makes room for another phone; whether there was one.

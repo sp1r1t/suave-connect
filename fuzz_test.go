@@ -63,8 +63,8 @@ func FuzzAnnouncement(f *testing.F) {
 				t.Fatalf("an address that is not the sender's: %q", address)
 			}
 		}
-		if len(found) > 64 {
-			t.Fatalf("one packet made %d records", len(found))
+		if len(found) > 1 || len(found["127.0.0.1"]) > mostNames {
+			t.Fatalf("one sender made %d records", len(found["127.0.0.1"]))
 		}
 	})
 }

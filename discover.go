@@ -15,8 +15,12 @@ const (
 	service    = "_suave._tcp.local."
 	searchTime = 3 * time.Second
 	othersTime = 400 * time.Millisecond
-	// mostPhones is how many are remembered in one search, whatever the network sends.
-	mostPhones = 64
+	// What is remembered in one search, whatever the network sends. One device that makes up names
+	// fills only its own part.
+	mostSenders = 1024
+	mostNames   = 8
+	// mostAsked is how many names are asked about at a time.
+	mostAsked = 64
 )
 
 var multicast = &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
@@ -133,23 +137,37 @@ type record struct {
 	id   string
 }
 
-type records map[string]*record
+// records are kept by who sent them and then by name, so nobody can change what the phone said.
+type records map[string]map[string]*record
 
-func (r records) of(name dnsmessage.Name) *record {
+func (r records) of(from net.IP, name dnsmessage.Name) *record {
 	key := strings.ToLower(name.String())
 	if !strings.HasSuffix(key, "."+service) {
 		return nil
 	}
-	if r[key] == nil && len(r) >= mostPhones {
-		return nil
+	sender := from.String()
+	names := r[sender]
+	if names == nil {
+		if len(r) >= mostSenders {
+			return nil
+		}
+		names = map[string]*record{}
+		r[sender] = names
 	}
-	if r[key] == nil {
-		r[key] = &record{name: name}
+	if names[key] == nil {
+		if len(names) >= mostNames {
+			return nil
+		}
+		// The phone answers for itself, so where the answer came from is where it is.
+		names[key] = &record{name: name, from: from}
 	}
-	return r[key]
+	return names[key]
 }
 
 func (r records) read(from net.IP, data []byte) {
+	if !atHome(from) {
+		return
+	}
 	var message dnsmessage.Message
 	if message.Unpack(data) != nil || !message.Response {
 		return
@@ -157,14 +175,13 @@ func (r records) read(from net.IP, data []byte) {
 	for _, resource := range append(message.Answers, message.Additionals...) {
 		switch body := resource.Body.(type) {
 		case *dnsmessage.PTRResource:
-			r.of(body.PTR)
+			r.of(from, body.PTR)
 		case *dnsmessage.SRVResource:
-			if phone := r.of(resource.Header.Name); phone != nil {
-				// The phone answers for itself, so where the answer came from is where it is.
-				phone.from, phone.port = from, body.Port
+			if phone := r.of(from, resource.Header.Name); phone != nil {
+				phone.port = body.Port
 			}
 		case *dnsmessage.TXTResource:
-			if phone := r.of(resource.Header.Name); phone != nil {
+			if phone := r.of(from, resource.Header.Name); phone != nil {
 				for _, text := range body.TXT {
 					if id, ok := strings.CutPrefix(text, "id="); ok {
 						phone.id = id
@@ -175,9 +192,19 @@ func (r records) read(from net.IP, data []byte) {
 	}
 }
 
+func (r records) all(yield func(*record) bool) {
+	for _, names := range r {
+		for _, phone := range names {
+			if !yield(phone) {
+				return
+			}
+		}
+	}
+}
+
 func (r records) incomplete() (names []dnsmessage.Name) {
-	for _, phone := range r {
-		if phone.port == 0 || phone.id == "" {
+	for phone := range r.all {
+		if len(names) < mostAsked && (phone.port == 0 || phone.id == "") {
 			names = append(names, phone.name)
 		}
 	}
@@ -185,10 +212,15 @@ func (r records) incomplete() (names []dnsmessage.Name) {
 }
 
 func (r records) addresses(id string) (found []string) {
-	for _, phone := range r {
+	for phone := range r.all {
 		if phone.port != 0 && phone.id != "" && phone.id == id {
 			found = append(found, net.JoinHostPort(phone.from.String(), strconv.Itoa(int(phone.port))))
 		}
 	}
 	return found
+}
+
+// atHome tells whether an address can be one in the user's own network, or this computer.
+func atHome(ip net.IP) bool {
+	return ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback()
 }

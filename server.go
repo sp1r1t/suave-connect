@@ -317,12 +317,7 @@ func (s *server) connect(ctx context.Context, address, written string) map[strin
 	}
 	if address == "" {
 		candidates := s.find(ctx, code[:idLength])
-		for _, found := range candidates {
-			if reachable(ctx, &Phone{Address: found, Certificate: code}) == nil {
-				address = found
-				break
-			}
-		}
+		address = locate(ctx, candidates, code)
 		if address == "" && len(candidates) > 0 {
 			return says("What answered in the network is not the phone this code belongs to. Ask the user for the address Suave shows after Add a computer, and call connect_phone with it.", true)
 		}
@@ -334,7 +329,7 @@ func (s *server) connect(ctx context.Context, address, written string) map[strin
 	if err != nil {
 		return says("The address needs its port, as in 192.168.1.20:47392. Suave shows it after Add a computer.", true)
 	}
-	if ip := net.ParseIP(host); ip == nil || !(ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback()) {
+	if ip := net.ParseIP(host); ip == nil || !atHome(ip) {
 		return says("The address has to be one in the home network, as in 192.168.1.20:47392. Suave shows it after Add a computer.", true)
 	}
 	started, err := startPairing(ctx, address, code, s.store.computer())
@@ -388,7 +383,10 @@ func (s *server) finish(ctx context.Context) map[string]any {
 			s.pairing.digits[:3]+" "+s.pairing.digits[3:]+", then call finish_connecting again.", false)
 	}
 	s.pairing = nil
-	if err := s.store.setPhone(*phone); err != nil {
+	if err := s.store.setPhone(*phone); errors.Is(err, errPhoneKept) {
+		return says("Another phone was connected to this computer in the meantime, so that one stays. "+
+			"If the user wants this one instead, ask them to run this in a terminal themselves, and then start again with connect_phone:\n\n"+forgetCommand(), true)
+	} else if err != nil {
 		return says("The phone allowed it, but this computer could not keep the key: "+err.Error(), true)
 	}
 	learned, err := s.learn(ctx)

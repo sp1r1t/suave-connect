@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -131,6 +132,43 @@ func reachable(ctx context.Context, p *Phone) error {
 	return nil
 }
 
+// locate returns the one of these addresses where the phone with this certificate answers, or "".
+// Several are tried at once, so false ones do not hold up the search.
+func locate(ctx context.Context, candidates []string, certificate string) string {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	next := make(chan string, len(candidates))
+	for _, address := range candidates {
+		next <- address
+	}
+	close(next)
+	found := make(chan string, 1)
+	var all sync.WaitGroup
+	for range min(len(candidates), 32) {
+		all.Go(func() {
+			for address := range next {
+				if ctx.Err() != nil {
+					return
+				}
+				if reachable(ctx, &Phone{Address: address, Certificate: certificate}) == nil {
+					select {
+					case found <- address:
+					default:
+					}
+					cancel()
+				}
+			}
+		})
+	}
+	all.Wait()
+	select {
+	case address := <-found:
+		return address
+	default:
+		return ""
+	}
+}
+
 // ask sends a request to the connected phone and looks for it in the network when it is not where
 // it was.
 func ask(ctx context.Context, store *Store, find finder, method string, params any) (json.RawMessage, error) {
@@ -141,17 +179,11 @@ func ask(ctx context.Context, store *Store, find finder, method string, params a
 	ctx, cancel := context.WithTimeout(ctx, answerTime)
 	defer cancel()
 	if err := reachable(ctx, p); err != nil {
-		address := ""
-		for _, found := range find(ctx, p.Certificate[:idLength]) {
-			p.Address = found
-			if reachable(ctx, p) == nil {
-				address = found
-				break
-			}
-		}
+		address := locate(ctx, find(ctx, p.Certificate[:idLength]), p.Certificate)
 		if address == "" {
 			return nil, err
 		}
+		p.Address = address
 		store.change(p.Key, func(kept *Phone) { kept.Address = address })
 	}
 	text, err := post(ctx, client(p.Certificate, nil), "https://"+p.Address+"/mcp", p.Key, map[string]any{
