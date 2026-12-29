@@ -1,6 +1,6 @@
 {
   "name": "suave-connect",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Look at and change the Suave keyboard on your phone, over your home network",
   "mcpServers": {
     "suave": {

@@ -20,7 +20,8 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: The tag is the version in the plugin
-        run: grep -qF "\"version\": \"${GITHUB_REF_NAME#v}\"" plugin/.claude-plugin/plugin.json
+        run: |
+          grep -qF "\"version\": \"${GITHUB_REF_NAME#v}\"" plugin/.claude-plugin/plugin.json
       - run: go vet ./... && go test ./...
       - name: Build, and compare with plugin/SHA256SUMS
         run: ./build.sh --check

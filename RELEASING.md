@@ -16,7 +16,7 @@ the plugin starts a program only when both agree.
 
 1. Raise `version` in `plugin/.claude-plugin/plugin.json`.
 2. Run `go test ./...`, then `./build.sh`, which writes `plugin/SHA256SUMS`. Commit both, signed.
-3. Make a signed tag, `git tag -s v0.4.0`, and push it.
+3. Make a signed tag, `git tag -s v0.4.1`, and push it.
 4. The workflow builds the programs again from the tag. It publishes them only if they are the ones in `SHA256SUMS`, with an
    attestation that says which workflow built them from which commit.
 5. Check it as a user would: `gh attestation verify suave-connect-linux-amd64 --repo sp1r1t/suave-connect`, and install the
