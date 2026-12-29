@@ -1,0 +1,16 @@
+#!/bin/sh
+# Starts the program for this computer.
+case "$(uname -s)" in
+  Linux) system=linux ;;
+  Darwin) system=darwin ;;
+  MINGW* | MSYS* | CYGWIN*) system=windows ;;
+  *) echo "suave-connect does not run on $(uname -s)" >&2; exit 1 ;;
+esac
+case "$(uname -m)" in
+  x86_64 | amd64) kind=amd64 ;;
+  aarch64 | arm64) kind=arm64 ;;
+  *) echo "suave-connect does not run on $(uname -m)" >&2; exit 1 ;;
+esac
+end=
+[ "$system" = windows ] && end=.exe
+exec "$(dirname "$0")/bin/suave-connect-$system-$kind$end" "$@"

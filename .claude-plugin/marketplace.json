@@ -1,0 +1,12 @@
+{
+  "name": "suave",
+  "owner": { "name": "Suave" },
+  "description": "Connects an assistant to the Suave keyboard on your phone",
+  "plugins": [
+    {
+      "name": "suave-connect",
+      "source": "./plugin",
+      "description": "Look at and change the Suave keyboard on your phone, over your home network"
+    }
+  ]
+}

@@ -1,0 +1,433 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// fakePhone answers as Suave does.
+type fakePhone struct {
+	*httptest.Server
+	certificate []byte
+
+	mu     sync.Mutex
+	open   bool
+	answer string // "", "allowed" or "refused"
+	key    string
+	locked bool
+	digits string
+	calls  []string
+	commit string
+	nonce  []byte
+}
+
+func newPhone(t *testing.T) *fakePhone {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Suave"}, NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(der)
+	p := &fakePhone{certificate: sum[:], open: true, key: "the-key", nonce: bytes.Repeat([]byte{9}, 32)}
+	p.Server = httptest.NewUnstartedServer(http.HandlerFunc(p.serve))
+	p.Config.ErrorLog = nil
+	p.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	p.StartTLS()
+	t.Cleanup(p.Close)
+	return p
+}
+
+func (p *fakePhone) address() string { return p.Listener.Addr().String() }
+
+func (p *fakePhone) serve(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	reply := func(v any) { json.NewEncoder(w).Encode(v) }
+	if r.URL.Path == "/pair" {
+		var m map[string]string
+		json.NewDecoder(r.Body).Decode(&m)
+		switch m["step"] {
+		case "ask":
+			if !p.open {
+				w.WriteHeader(403)
+				return
+			}
+			p.commit = m["commitment"]
+			reply(map[string]string{"request": "r", "nonce": hex.EncodeToString(p.nonce)})
+		case "open":
+			nonce, _ := hex.DecodeString(m["nonce"])
+			if hex.EncodeToString(commitmentTo(nonce)) != p.commit {
+				w.WriteHeader(403)
+				return
+			}
+			p.digits = digits(p.certificate, nonce, p.nonce)
+			reply(map[string]string{"state": "waiting"})
+		case "wait":
+			switch p.answer {
+			case "":
+				reply(map[string]string{"state": "waiting"})
+			case "allowed":
+				reply(map[string]string{"state": "allowed", "key": p.key})
+			default:
+				reply(map[string]string{"state": p.answer})
+			}
+		}
+		return
+	}
+	if r.Header.Get("Authorization") != "Bearer "+p.key {
+		w.WriteHeader(401)
+		return
+	}
+	if p.locked {
+		w.WriteHeader(503)
+		return
+	}
+	var m struct {
+		Method string
+		Params struct {
+			Name      string
+			Arguments json.RawMessage
+		}
+	}
+	json.NewDecoder(r.Body).Decode(&m)
+	result := map[string]any{}
+	switch m.Method {
+	case "initialize":
+		result["instructions"] = "About this keyboard"
+	case "tools/list":
+		result["tools"] = []any{map[string]any{"name": "get_board"}}
+	case "tools/call":
+		p.calls = append(p.calls, m.Params.Name+string(m.Params.Arguments))
+		result["content"] = []any{map[string]any{"type": "text", "text": "the Board"}}
+	}
+	reply(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
+}
+
+func (p *fakePhone) set(change func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	change()
+}
+
+// assistant drives the server as Claude Code does.
+type assistant struct {
+	t    *testing.T
+	in   io.Writer
+	out  chan map[string]any
+	next int
+}
+
+func start(t *testing.T, store *Store, find finder) (*assistant, *server) {
+	t.Helper()
+	inRead, inWrite := io.Pipe()
+	outRead, outWrite := io.Pipe()
+	s := newServer(store, outWrite)
+	s.find = find
+	s.patience = 0
+	go s.serve(inRead)
+	t.Cleanup(func() { inWrite.Close() })
+	a := &assistant{t: t, in: inWrite, out: make(chan map[string]any, 10)}
+	go func() {
+		d := json.NewDecoder(outRead)
+		for {
+			var m map[string]any
+			if d.Decode(&m) != nil {
+				return
+			}
+			a.out <- m
+		}
+	}()
+	return a, s
+}
+
+func (a *assistant) receive() map[string]any {
+	a.t.Helper()
+	select {
+	case m := <-a.out:
+		return m
+	case <-time.After(10 * time.Second):
+		a.t.Fatal("no answer")
+		return nil
+	}
+}
+
+func (a *assistant) ask(method string, params any) map[string]any {
+	a.t.Helper()
+	a.next++
+	data, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": a.next, "method": method, "params": params})
+	a.in.Write(append(data, '\n'))
+	return a.receive()
+}
+
+func (a *assistant) tool(name string, arguments any) (string, bool) {
+	a.t.Helper()
+	m := a.ask("tools/call", map[string]any{"name": name, "arguments": arguments})
+	if m["method"] == "notifications/tools/list_changed" {
+		m = a.receive()
+	}
+	return a.text(m)
+}
+
+func (a *assistant) text(m map[string]any) (string, bool) {
+	a.t.Helper()
+	result, ok := m["result"].(map[string]any)
+	if !ok {
+		a.t.Fatalf("no result: %v", m)
+	}
+	failed, _ := result["isError"].(bool)
+	return result["content"].([]any)[0].(map[string]any)["text"].(string), failed
+}
+
+func names(m map[string]any) string {
+	var all []string
+	for _, tool := range m["result"].(map[string]any)["tools"].([]any) {
+		all = append(all, tool.(map[string]any)["name"].(string))
+	}
+	return strings.Join(all, " ")
+}
+
+func newStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := openStoreAt(filepath.Join(t.TempDir(), "c", "phone.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func nobody(context.Context, string) []string { return nil }
+
+func contains(t *testing.T, text, part string) {
+	t.Helper()
+	if !strings.Contains(text, part) {
+		t.Fatalf("%q does not say %q", text, part)
+	}
+}
+
+func connected(t *testing.T, p *fakePhone, find finder) (*assistant, *Store) {
+	t.Helper()
+	store := newStore(t)
+	a, _ := start(t, store, find)
+	if text, failed := a.tool("connect_phone", map[string]any{"address": p.address()}); failed {
+		t.Fatal(text)
+	}
+	p.set(func() { p.answer = "allowed" })
+	if text, failed := a.tool("finish_connecting", map[string]any{}); failed {
+		t.Fatal(text)
+	}
+	return a, store
+}
+
+func TestDigitsAreTheOnesThePhoneMakes(t *testing.T) {
+	// The same values are checked in Suave.
+	certificate := make([]byte, 32)
+	for i := range certificate {
+		certificate[i] = byte(i)
+	}
+	if d := digits(certificate, bytes.Repeat([]byte{7}, 32), bytes.Repeat([]byte{9}, 32)); d != "574904" {
+		t.Fatal(d)
+	}
+}
+
+func TestConnectingAPhone(t *testing.T) {
+	p := newPhone(t)
+	store := newStore(t)
+	a, _ := start(t, store, nobody)
+
+	hello := a.ask("initialize", map[string]any{"protocolVersion": "2025-06-18"})["result"].(map[string]any)
+	if hello["protocolVersion"] != "2025-06-18" {
+		t.Fatal(hello)
+	}
+	if got := names(a.ask("tools/list", nil)); got != "connect_phone finish_connecting" {
+		t.Fatal(got)
+	}
+	text, _ := a.tool("get_board", nil)
+	contains(t, text, "connect_phone")
+
+	text, _ = a.tool("connect_phone", map[string]any{"address": p.address()})
+	contains(t, text, p.digits[:3]+" "+p.digits[3:])
+	text, _ = a.tool("finish_connecting", nil)
+	contains(t, text, "not answered")
+	p.set(func() { p.answer = "allowed" })
+	m := a.ask("tools/call", map[string]any{"name": "finish_connecting"})
+	if m["method"] != "notifications/tools/list_changed" {
+		t.Fatal(m)
+	}
+	text, _ = a.text(a.receive())
+	contains(t, text, "About this keyboard")
+	if got := names(a.ask("tools/list", nil)); got != "connect_phone finish_connecting get_board" {
+		t.Fatal(got)
+	}
+	text, failed := a.tool("get_board", map[string]any{"id": "x"})
+	if text != "the Board" || failed || p.calls[0] != `get_board{"id":"x"}` {
+		t.Fatal(text, p.calls)
+	}
+	if info, err := os.Stat(store.path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
+		t.Fatal(info.Mode(), err)
+	}
+	again, err := openStoreAt(store.path)
+	if err != nil || again.phone().Key != p.key || again.computer() != store.computer() {
+		t.Fatal("not kept", err)
+	}
+}
+
+func TestSomebodyInBetweenShowsOtherDigits(t *testing.T) {
+	phone, other := newPhone(t), newPhone(t)
+	seen := ""
+	for _, p := range []*fakePhone{phone, other} {
+		started, err := startPairing(context.Background(), p.address(), "ab")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if started.digits != p.digits || started.digits == seen {
+			t.Fatal(started.digits, p.digits, seen)
+		}
+		seen = started.digits
+	}
+}
+
+func TestRefusedOrNotExpected(t *testing.T) {
+	p := newPhone(t)
+	p.open = false
+	store := newStore(t)
+	a, _ := start(t, store, nobody)
+	text, failed := a.tool("connect_phone", map[string]any{"address": p.address()})
+	contains(t, text, "Add a computer")
+	p.set(func() { p.open = true; p.answer = "refused" })
+	a.tool("connect_phone", map[string]any{"address": p.address()})
+	text, failed = a.tool("finish_connecting", nil)
+	contains(t, text, "refused")
+	if !failed || store.phone() != nil {
+		t.Fatal("connected although refused")
+	}
+}
+
+func TestAPhoneThatMovedIsFoundAgain(t *testing.T) {
+	p, other := newPhone(t), newPhone(t)
+	find := func(_ context.Context, id string) []string {
+		if id != hex.EncodeToString(p.certificate)[:16] {
+			t.Errorf("looked for %q", id)
+		}
+		return []string{other.address(), p.address()}
+	}
+	a, store := connected(t, p, find)
+	store.change(p.key, func(kept *Phone) { kept.Address = other.address() })
+	if text, _ := a.tool("get_board", nil); text != "the Board" {
+		t.Fatal(text)
+	}
+	if store.phone().Address != p.address() {
+		t.Fatal("the address was not kept")
+	}
+	if len(other.calls) != 0 {
+		t.Fatal("another device was asked")
+	}
+}
+
+func TestTheKeyNeverGoesToAnotherDevice(t *testing.T) {
+	p, other := newPhone(t), newPhone(t)
+	a, store := connected(t, p, nobody)
+	store.change(p.key, func(kept *Phone) { kept.Address = other.address() })
+	text, failed := a.tool("get_board", nil)
+	contains(t, text, "Another device")
+	if !failed || len(other.calls) != 0 {
+		t.Fatal("another device was asked")
+	}
+}
+
+func TestLockedRemovedAndAway(t *testing.T) {
+	p := newPhone(t)
+	a, store := connected(t, p, nobody)
+	p.set(func() { p.locked = true })
+	text, _ := a.tool("get_board", nil)
+	contains(t, text, "locked")
+	p.set(func() { p.locked = false; p.key = "another" })
+	text, _ = a.tool("get_board", nil)
+	contains(t, text, "does not know this computer")
+	p.Close()
+	text, _ = a.tool("get_board", nil)
+	contains(t, text, "Home network")
+
+	// An assistant that starts now still learns what Suave can do.
+	later, _ := start(t, store, nobody)
+	hello := later.ask("initialize", map[string]any{})["result"].(map[string]any)
+	contains(t, hello["instructions"].(string), "About this keyboard")
+	if got := names(later.ask("tools/list", nil)); got != "connect_phone finish_connecting get_board" {
+		t.Fatal(got)
+	}
+}
+
+func TestWhatIsNotARequest(t *testing.T) {
+	a, _ := start(t, newStore(t), nobody)
+	io.WriteString(a.in, "nonsense\n")
+	if m := a.receive(); m["error"].(map[string]any)["code"] != -32700.0 {
+		t.Fatal(m)
+	}
+	io.WriteString(a.in, `{"jsonrpc":"2.0","method":"notifications/initialized"}`+"\n")
+	if m := a.ask("resources/list", nil); m["error"].(map[string]any)["code"] != -32601.0 {
+		t.Fatal(m)
+	}
+}
+
+func TestAnswersInTheNetworkAreRead(t *testing.T) {
+	name := dnsmessage.MustNewName("Suave 0123456789abcdef._suave._tcp.local.")
+	kind := dnsmessage.MustNewName(service)
+	header := func(n dnsmessage.Name) dnsmessage.ResourceHeader {
+		return dnsmessage.ResourceHeader{Name: n, Class: dnsmessage.ClassINET}
+	}
+	pack := func(m dnsmessage.Message) []byte {
+		m.Response = true
+		data, err := m.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	from := net.IPv4(192, 168, 1, 20)
+	r := records{}
+	r.read(from, []byte("nonsense"))
+	r.read(from, pack(dnsmessage.Message{Answers: []dnsmessage.Resource{
+		{Header: header(kind), Body: &dnsmessage.PTRResource{PTR: name}},
+		{Header: header(dnsmessage.MustNewName("printer._ipp._tcp.local.")), Body: &dnsmessage.SRVResource{Port: 1, Target: kind}},
+	}}))
+	if len(r) != 1 || len(r.incomplete()) != 1 || r.addresses("") != nil {
+		t.Fatal(r)
+	}
+	r.read(from, pack(dnsmessage.Message{Additionals: []dnsmessage.Resource{
+		{Header: header(name), Body: &dnsmessage.SRVResource{Port: 47392, Target: kind}},
+		{Header: header(name), Body: &dnsmessage.TXTResource{TXT: []string{"id=0123456789abcdef"}}},
+	}}))
+	if got := r.addresses("0123456789abcdef"); len(got) != 1 || got[0] != "192.168.1.20:47392" {
+		t.Fatal(got)
+	}
+	if r.addresses("ffffffffffffffff") != nil || len(r.incomplete()) != 0 {
+		t.Fatal(r)
+	}
+}
