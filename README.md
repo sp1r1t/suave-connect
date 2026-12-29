@@ -39,6 +39,7 @@ Cursor and every other assistant that runs on your computer and supports MCP: se
 
 1. In Suave, open **Connect an assistant**. Switch on **Let an assistant connect** and **Home network**.
 2. Tap **Add a computer**, copy the sentence you see, and give it to your assistant within ten minutes.
+   If it does not have suave-connect yet, it installs it first. If it has to restart after that, give it the sentence again.
 3. Your assistant shows six digits, and so does your phone. When they are the same, tap **Allow**.
 
 You do this once. If your phone gets another address later, suave-connect looks for it in your network.

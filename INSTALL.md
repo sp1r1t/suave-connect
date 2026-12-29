@@ -57,9 +57,12 @@ To update it later, do the same with the new release.
 
 ## When it is installed
 
-Tell the user what was changed, whether the assistant has to be restarted, and how to go on:
+Tell the user what was changed and whether the assistant has to be restarted.
+
+If the user already gave you the address and the code of their phone, connect with suave-connect's tools. If you only have
+those after a restart, ask the user to give you the same sentence again then. Do not start the program yourself instead.
+
+Otherwise, tell the user how to go on, and do not connect to a phone before they have given you that sentence:
 
 > In Suave on your phone, open **Connect an assistant**, switch on **Let an assistant connect** and **Home network**, tap
 > **Add a computer**, and give me the sentence you see there.
-
-Do not connect to a phone before the user has given you that sentence.
