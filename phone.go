@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -21,7 +20,7 @@ const (
 	reachTime = 3 * time.Second
 	// A change of a large Board takes the phone a moment.
 	answerTime  = 90 * time.Second
-	answerLimit = 32 << 20
+	answerLimit = 16 << 20
 	// codeLength is how much of the fingerprint the user carries over, in hexadecimal digits.
 	codeLength = 20
 )
@@ -31,7 +30,7 @@ var (
 	errAway       = errors.New("the phone did not answer")
 )
 
-// status is an answer other than 200 or 202.
+// status is an answer other than 200.
 type status int
 
 func (s status) Error() string { return fmt.Sprintf("the phone answered %d", int(s)) }
@@ -72,7 +71,7 @@ func client(certificate string, seen *string) *http.Client {
 	}
 }
 
-// post sends one message and returns the answer's body. An answer that is not 200 or 202 is a status.
+// post sends one message and returns the answer's body. An answer that is not 200 is a status.
 func post(ctx context.Context, c *http.Client, url, key string, body any) ([]byte, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -99,7 +98,7 @@ func post(ctx context.Context, c *http.Client, url, key string, body any) ([]byt
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errAway, err)
 	}
-	if answer.StatusCode != http.StatusOK && answer.StatusCode != http.StatusAccepted {
+	if answer.StatusCode != http.StatusOK {
 		return nil, status(answer.StatusCode)
 	}
 	return text, nil
@@ -132,43 +131,6 @@ func reachable(ctx context.Context, p *Phone) error {
 	return nil
 }
 
-// locate returns the one of these addresses where the phone with this certificate answers, or "".
-// Several are tried at once, so false ones do not hold up the search.
-func locate(ctx context.Context, candidates []string, certificate string) string {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	next := make(chan string, len(candidates))
-	for _, address := range candidates {
-		next <- address
-	}
-	close(next)
-	found := make(chan string, 1)
-	var all sync.WaitGroup
-	for range min(len(candidates), 32) {
-		all.Go(func() {
-			for address := range next {
-				if ctx.Err() != nil {
-					return
-				}
-				if reachable(ctx, &Phone{Address: address, Certificate: certificate}) == nil {
-					select {
-					case found <- address:
-					default:
-					}
-					cancel()
-				}
-			}
-		})
-	}
-	all.Wait()
-	select {
-	case address := <-found:
-		return address
-	default:
-		return ""
-	}
-}
-
 // ask sends a request to the connected phone and looks for it in the network when it is not where
 // it was.
 func ask(ctx context.Context, store *Store, find finder, method string, params any) (json.RawMessage, error) {
@@ -179,7 +141,7 @@ func ask(ctx context.Context, store *Store, find finder, method string, params a
 	ctx, cancel := context.WithTimeout(ctx, answerTime)
 	defer cancel()
 	if err := reachable(ctx, p); err != nil {
-		address := locate(ctx, find(ctx, p.Certificate[:idLength]), p.Certificate)
+		address := find(ctx, p.Certificate)
 		if address == "" {
 			return nil, err
 		}

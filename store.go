@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 )
@@ -61,7 +60,8 @@ func openStoreAt(path string) (*Store, error) {
 	return s, s.update(func(*Kept) bool { return true })
 }
 
-// read takes over what the file holds; without a file, nothing is known yet.
+// read takes over what the file holds; without a file, nothing is known yet. A damaged one says nothing:
+// what this program knew before still holds, and one that starts now lets the user connect the phone again.
 func (s *Store) read() error {
 	data, err := os.ReadFile(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -72,16 +72,15 @@ func (s *Store) read() error {
 		return err
 	}
 	var kept Kept
-	if json.Unmarshal(data, &kept) != nil || kept.Phone != nil && !isCertificate(kept.Phone.Certificate) {
-		return errors.New(s.path + " is damaged; delete it and connect the phone again")
+	if json.Unmarshal(data, &kept) == nil && (kept.Phone == nil || isCertificate(kept.Phone.Certificate)) {
+		s.kept = kept
 	}
-	s.kept = kept
 	return nil
 }
 
 func isCertificate(text string) bool {
 	data, err := hex.DecodeString(text)
-	return err == nil && len(data) == sha256.Size
+	return err == nil && len(data) == sha256.Size && hex.EncodeToString(data) == text
 }
 
 // update reads the file, lets edit change what it holds, and writes it when edit says so.
@@ -117,12 +116,11 @@ func lock(path string) (func(), error) {
 			file.Close()
 			return func() { os.Remove(path) }, nil
 		}
-		if info, gone := os.Stat(path); gone == nil && time.Since(info.ModTime()) > 3*time.Second {
-			os.Remove(path)
-			continue
-		}
 		if time.Now().After(end) {
 			return nil, err
+		}
+		if info, gone := os.Stat(path); gone == nil && time.Since(info.ModTime()) > 3*time.Second {
+			os.Remove(path)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -154,7 +152,7 @@ var errPhoneKept = errors.New("another phone is connected")
 func (s *Store) setPhone(p Phone) error {
 	other := false
 	err := s.update(func(kept *Kept) bool {
-		other = kept.Phone != nil && !strings.EqualFold(kept.Phone.Certificate, p.Certificate)
+		other = kept.Phone != nil && kept.Phone.Certificate != p.Certificate
 		if !other {
 			kept.Phone = &p
 		}
@@ -166,14 +164,12 @@ func (s *Store) setPhone(p Phone) error {
 	return err
 }
 
-// forget makes room for another phone; whether there was one.
-func (s *Store) forget() (known bool, err error) {
-	err = s.update(func(kept *Kept) bool {
-		known = kept.Phone != nil
+// forget makes room for another phone.
+func (s *Store) forget() error {
+	return s.update(func(kept *Kept) bool {
 		kept.Phone = nil
-		return known
+		return true
 	})
-	return known, err
 }
 
 // change edits the phone with this key; another one that was connected meanwhile stays as it is.
@@ -189,7 +185,7 @@ func (s *Store) change(key string, edit func(*Phone)) {
 }
 
 func (s *Store) write() error {
-	data, err := json.MarshalIndent(s.kept, "", "  ")
+	data, err := json.Marshal(s.kept)
 	if err != nil {
 		return err
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -48,18 +49,16 @@ type server struct {
 	out   io.Writer
 	outMu sync.Mutex
 
-	runMu   sync.Mutex
-	running map[string]context.CancelFunc
+	work sync.WaitGroup
+	// renewed is done once per session, see renew.
+	renewed sync.Once
 
 	pairMu  sync.Mutex
 	pairing *pairing
 }
 
 func newServer(store *Store, out io.Writer) *server {
-	return &server{
-		store: store, find: findPhones, patience: 50 * time.Second, out: out,
-		running: map[string]context.CancelFunc{},
-	}
+	return &server{store: store, find: findPhone, patience: 50 * time.Second, out: out}
 }
 
 func (s *server) send(message map[string]any) {
@@ -77,14 +76,13 @@ func (s *server) send(message map[string]any) {
 // user does not hold up anything else.
 func (s *server) serve(in io.Reader) {
 	ctx, cancel := context.WithCancel(context.Background())
-	var work sync.WaitGroup
-	defer work.Wait()
+	defer s.work.Wait()
 	defer cancel()
 	lines := bufio.NewReader(in)
 	for {
 		line, err := lines.ReadBytes('\n')
 		if len(strings.TrimSpace(string(line))) > 0 {
-			s.receive(ctx, line, &work)
+			s.receive(ctx, line)
 		}
 		if err != nil {
 			return
@@ -92,43 +90,22 @@ func (s *server) serve(in io.Reader) {
 	}
 }
 
-func (s *server) receive(ctx context.Context, line []byte, work *sync.WaitGroup) {
+func (s *server) receive(ctx context.Context, line []byte) {
 	var r request
 	if json.Unmarshal(line, &r) != nil {
 		s.send(map[string]any{"id": nil, "error": rpcError{-32700, "This is not one JSON request"}})
 		return
 	}
-	if len(r.ID) == 0 {
-		if r.Method == "notifications/cancelled" {
-			var p struct {
-				RequestID json.RawMessage `json:"requestId"`
-			}
-			json.Unmarshal(r.Params, &p)
-			s.runMu.Lock()
-			if stop := s.running[string(p.RequestID)]; stop != nil {
-				stop()
-			}
-			s.runMu.Unlock()
-		}
+	if len(r.ID) == 0 || r.Method == "" {
+		// A notification needs no answer, and nothing is ever asked of the assistant. A cancelled
+		// request goes on: what was sent to the phone cannot be called back.
 		return
 	}
-	if r.Method == "" {
-		return // an answer; nothing is ever asked of the assistant
-	}
-	ctx, stop := context.WithCancel(ctx)
-	s.runMu.Lock()
-	s.running[string(r.ID)] = stop
-	s.runMu.Unlock()
-	work.Go(func() {
+	s.work.Go(func() {
 		result, err := s.answer(ctx, r)
-		cancelled := ctx.Err() != nil
-		s.runMu.Lock()
-		delete(s.running, string(r.ID))
-		s.runMu.Unlock()
-		stop()
 		var failed *rpcError
 		switch {
-		case cancelled:
+		case ctx.Err() != nil:
 		case errors.As(err, &failed):
 			s.send(map[string]any{"id": r.ID, "error": failed})
 		case err != nil:
@@ -163,7 +140,7 @@ func (s *server) answer(ctx context.Context, r request) (any, error) {
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
-		return s.tools(ctx), nil
+		return s.tools(), nil
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -192,6 +169,7 @@ func (s *server) answer(ctx context.Context, r request) (any, error) {
 		if err != nil && !errors.As(err, &refused) {
 			return says(explain(err), true), nil
 		}
+		s.renewed.Do(func() { s.work.Go(func() { s.renew(ctx) }) })
 		return result, err
 	}
 	return nil, &rpcError{-32601, "Unknown method: " + r.Method}
@@ -257,24 +235,45 @@ var ownTools = []any{
 	},
 }
 
-// tools are the phone's and the two for connecting. Out of reach, the phone offers what it did last.
-func (s *server) tools(ctx context.Context) map[string]any {
+// tools are the two for connecting and what the phone offered last. The phone is not asked here: every
+// session that starts would keep its connection open, which ends after a time without use.
+func (s *server) tools() map[string]any {
 	all := slices.Clone(ownTools)
 	phone := s.store.phone()
 	if phone == nil {
 		return map[string]any{"tools": all}
 	}
-	offered := phone.Tools
-	if learned, err := s.learn(ctx); err == nil {
-		offered = learned.Tools
-	}
 	var theirs []any
-	json.Unmarshal(offered, &theirs)
-	return map[string]any{"tools": append(all, theirs...)}
+	json.Unmarshal(phone.Tools, &theirs)
+	taken := map[string]bool{"connect_phone": true, "finish_connecting": true}
+	for _, t := range theirs {
+		tool, _ := t.(map[string]any)
+		// One that is no tool, or takes another's name, could make the assistant refuse them all.
+		if name, _ := tool["name"].(string); name != "" && !taken[name] {
+			taken[name] = true
+			all = append(all, tool)
+		}
+	}
+	return map[string]any{"tools": all}
+}
+
+// renew learns once per session, after the phone was used, what a newer Suave offers.
+func (s *server) renew(ctx context.Context) {
+	before := s.store.phone()
+	if _, err := s.learn(ctx); err != nil {
+		return
+	}
+	if after := s.store.phone(); before != nil && after != nil && !bytes.Equal(before.Tools, after.Tools) {
+		s.send(map[string]any{"method": "notifications/tools/list_changed"})
+	}
 }
 
 // learn asks the phone what it offers and keeps it.
 func (s *server) learn(ctx context.Context) (*Phone, error) {
+	phone := s.store.phone()
+	if phone == nil {
+		return nil, errNotConnected
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	list, err := ask(ctx, s.store, s.find, "tools/list", map[string]any{})
@@ -294,12 +293,11 @@ func (s *server) learn(ctx context.Context) (*Phone, error) {
 	if json.Unmarshal(list, &offered) != nil || json.Unmarshal(hello, &greeting) != nil {
 		return nil, errors.New("the phone's answer could not be read")
 	}
-	if phone := s.store.phone(); phone != nil {
-		s.store.change(phone.Key, func(kept *Phone) {
-			kept.Tools, kept.Instructions = offered.Tools, greeting.Instructions
-		})
-	}
-	return s.store.phone(), nil
+	phone.Tools, phone.Instructions = offered.Tools, greeting.Instructions
+	s.store.change(phone.Key, func(kept *Phone) {
+		kept.Tools, kept.Instructions = phone.Tools, phone.Instructions
+	})
+	return phone, nil
 }
 
 func (s *server) connect(ctx context.Context, address, written string) map[string]any {
@@ -316,12 +314,7 @@ func (s *server) connect(ctx context.Context, address, written string) map[strin
 			"If they want to connect another phone, or Suave was installed anew, ask them to run this in a terminal themselves, and then try again:\n\n"+forgetCommand(), true)
 	}
 	if address == "" {
-		candidates := s.find(ctx, code[:idLength])
-		address = locate(ctx, candidates, code)
-		if address == "" && len(candidates) > 0 {
-			return says("What answered in the network is not the phone this code belongs to. Ask the user for the address Suave shows after Add a computer, and call connect_phone with it.", true)
-		}
-		if address == "" {
+		if address = s.find(ctx, code); address == "" {
 			return says("The phone was not found in the network. Ask the user for the address Suave shows after Add a computer, and call connect_phone with it. "+offInSuave, true)
 		}
 	}

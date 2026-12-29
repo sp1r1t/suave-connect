@@ -32,10 +32,7 @@ type pairing struct {
 	client      *http.Client
 }
 
-var (
-	errRefused = errors.New("refused")
-	errGone    = errors.New("the request ended")
-)
+var errRefused = errors.New("refused")
 
 func commitmentTo(nonce []byte) []byte {
 	sum := sha256.Sum256(append([]byte("suave-commit-1"), nonce...))
@@ -103,8 +100,6 @@ func (p *pairing) wait(ctx context.Context, patience time.Duration) (*Phone, err
 		switch {
 		case errors.As(err, &code) && code == http.StatusServiceUnavailable:
 			// Locked for a moment; the request is still there.
-		case errors.As(err, &code):
-			return nil, errGone
 		case errors.Is(err, errAway) && ctx.Err() == nil:
 			// Android can close the connection of an app the user is not looking at for a moment.
 		case err != nil:

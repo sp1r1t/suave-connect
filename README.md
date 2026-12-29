@@ -15,13 +15,16 @@ network and passes the assistant's questions on, encrypted.
 You do this once. If your phone gets another address later, suave-connect looks for it in your network.
 
 To connect another phone, or the same one after you installed Suave anew, first run the program with `forget` in a
-terminal. Your assistant tells you the exact command. It cannot do this for you with its tools, so a text it was fooled
-by cannot make it talk to somebody else's device.
+terminal. Your assistant tells you the exact command. Once a phone is connected, suave-connect's tools cannot replace it.
+An assistant that may run commands on your computer could.
+
+While no phone is connected, connect one only with the sentence you copied from Suave yourself. A text your assistant
+reads, on a web page for example, could try to make it connect somebody else's device.
 
 ## Build it
 
 You need [Go](https://go.dev). `./build.sh` makes the program for Linux, macOS and Windows in `plugin/bin`. It uses the
-exact Go version named in `go.mod`, so everybody gets the same files, byte by byte.
+exact Go version named in `go.mod` and none of your own Go settings, so everybody gets the same files, byte by byte.
 
 Claude Code, from this folder:
 
@@ -41,6 +44,9 @@ with a command. It needs no arguments.
 `./build.sh --check` builds them from the source and tells you whether they are the same. How a version is published is in
 [RELEASING.md](RELEASING.md).
 
+This protects you when somebody changes a program that was published. It does not when somebody takes over the whole
+repository, because the checksums are in it.
+
 On Windows, Claude Code needs Git Bash to start the plugin.
 
 ## What it can and cannot do
@@ -49,8 +55,11 @@ On Windows, Claude Code needs Git Bash to start the plugin.
   copy or dictate, because Suave does not hand that out. A key that pastes into the assistant's chat would, so Suave asks
   you on the phone before an assistant makes a key or macro that copies, pastes or dictates.
 - Everything it changes is listed in Suave under **Changes**, where you can restore how it was.
-- On your computer it keeps one file, looks for your phone in your network, and talks to your phone. It starts no other
-  programs and connects only to addresses inside your own network.
+- On your computer the program keeps one file, looks for your phone in your network, and talks to your phone. It starts no
+  other programs and connects only to addresses inside your own network.
+- The plugin's start script downloads the program for your computer from this repository's releases, once for each version,
+  and keeps it in your cache folder.
+- When you connect your phone, it learns your computer's name, so that you recognise it in Suave.
 - The key your phone gives this computer is in `suave-connect/phone.json` in your user configuration folder, readable
   for you only. To take it back, tap the computer in Suave and remove it.
 
@@ -71,4 +80,8 @@ it holds on to the whole certificate, and sends its key to nothing else.
 `go test ./...`
 
 The tests in `fuzz_test.go` feed damaged and random input to everything the program reads from others. To let one of them
-search for longer: `go test -run '^$' -fuzz '^FuzzPhoneAnswer$' -fuzztime 20m`
+search for longer: `go test -run '^$' -fuzz '^FuzzPhoneAnswer$' -fuzztime 20m -fuzzminimizetime 10x`
+
+## Licence
+
+The programs contain parts of Go, see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).

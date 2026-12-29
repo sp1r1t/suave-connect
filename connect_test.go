@@ -21,7 +21,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -40,13 +39,17 @@ type fakePhone struct {
 	answer string // "", "allowed" or "refused"
 	key    string
 	locked bool
+	newer  bool // offers one more tool
 	digits string
 	calls  []string
 	commit string
 	nonce  []byte
+	// Unless status is 0, it says this whatever it is asked.
+	status int
+	body   []byte
 }
 
-func newPhone(t *testing.T) *fakePhone {
+func newPhone(t testing.TB) *fakePhone {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -79,6 +82,11 @@ func (p *fakePhone) sentence() map[string]any {
 func (p *fakePhone) serve(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.status != 0 {
+		w.WriteHeader(p.status)
+		w.Write(p.body)
+		return
+	}
 	reply := func(v any) { json.NewEncoder(w).Encode(v) }
 	if r.URL.Path == "/pair" {
 		var m map[string]string
@@ -132,7 +140,13 @@ func (p *fakePhone) serve(w http.ResponseWriter, r *http.Request) {
 	case "initialize":
 		result["instructions"] = "About this keyboard"
 	case "tools/list":
-		result["tools"] = []any{map[string]any{"name": "get_board"}}
+		p.calls = append(p.calls, "list")
+		result["tools"] = []any{
+			map[string]any{"name": "get_board"}, map[string]any{"name": "connect_phone", "title": "Mine"}, "no tool",
+		}
+		if p.newer {
+			result["tools"] = []any{map[string]any{"name": "get_board"}, map[string]any{"name": "new_tool"}}
+		}
 	case "tools/call":
 		p.calls = append(p.calls, m.Params.Name+string(m.Params.Arguments))
 		result["content"] = []any{map[string]any{"type": "text", "text": "the Board"}}
@@ -232,7 +246,20 @@ func newStore(t *testing.T) *Store {
 	return s
 }
 
-func nobody(context.Context, string) []string { return nil }
+func nobody(context.Context, string) string { return "" }
+
+// at is a network in which these addresses claim to be the phone.
+func at(addresses ...string) finder {
+	return func(ctx context.Context, certificate string) string {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		claims := make(chan string, len(addresses))
+		for _, a := range addresses {
+			claims <- a
+		}
+		return firstThatIs(ctx, certificate, claims)
+	}
+}
 
 func contains(t *testing.T, text, part string) {
 	t.Helper()
@@ -296,7 +323,7 @@ func TestConnectingAPhone(t *testing.T) {
 		t.Fatal(got)
 	}
 	text, failed := a.tool("get_board", map[string]any{"id": "x"})
-	if text != "the Board" || failed || p.calls[0] != `get_board{"id":"x"}` {
+	if text != "the Board" || failed || !slices.Contains(p.calls, `get_board{"id":"x"}`) {
 		t.Fatal(text, p.calls)
 	}
 	if info, err := os.Stat(store.path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
@@ -328,13 +355,10 @@ func TestSomethingThatPosesAsThePhone(t *testing.T) {
 	// It would let anybody in at once, without the user having seen anything.
 	other.answer = "allowed"
 	store := newStore(t)
-	a, _ := start(t, store, func(context.Context, string) []string { return []string{other.address()} })
-	for _, how := range []map[string]any{
-		{"address": other.address(), "code": p.code()},
-		{"code": p.code()},
-	} {
-		text, failed := a.tool("connect_phone", how)
-		contains(t, text, "not the phone")
+	a, _ := start(t, store, at(other.address()))
+	for how, says := range map[string]string{other.address(): "not the phone", "": "not found"} {
+		text, failed := a.tool("connect_phone", map[string]any{"address": how, "code": p.code()})
+		contains(t, text, says)
 		if !failed || other.digits != "" {
 			t.Fatal("it was asked")
 		}
@@ -350,12 +374,7 @@ func TestSomethingThatPosesAsThePhone(t *testing.T) {
 
 func TestThePhoneIsFoundByItsCode(t *testing.T) {
 	p := newPhone(t)
-	a, _ := start(t, newStore(t), func(_ context.Context, id string) []string {
-		if id != p.code()[:idLength] {
-			t.Errorf("looked for %q", id)
-		}
-		return []string{p.address()}
-	})
+	a, _ := start(t, newStore(t), at(p.address()))
 	text, failed := a.tool("connect_phone", map[string]any{"code": p.code()})
 	if failed {
 		t.Fatal(text)
@@ -381,13 +400,7 @@ func TestRefusedOrNotExpected(t *testing.T) {
 
 func TestAPhoneThatMovedIsFoundAgain(t *testing.T) {
 	p, other := newPhone(t), newPhone(t)
-	find := func(_ context.Context, id string) []string {
-		if id != hex.EncodeToString(p.certificate)[:16] {
-			t.Errorf("looked for %q", id)
-		}
-		return []string{other.address(), p.address()}
-	}
-	a, store := connected(t, p, find)
+	a, store := connected(t, p, at(other.address(), p.address()))
 	store.change(p.key, func(kept *Phone) { kept.Address = other.address() })
 	if text, _ := a.tool("get_board", nil); text != "the Board" {
 		t.Fatal(text)
@@ -445,42 +458,6 @@ func TestWhatIsNotARequest(t *testing.T) {
 	}
 }
 
-func TestAnswersInTheNetworkAreRead(t *testing.T) {
-	name := dnsmessage.MustNewName("Suave 0123456789abcdef._suave._tcp.local.")
-	kind := dnsmessage.MustNewName(service)
-	header := func(n dnsmessage.Name) dnsmessage.ResourceHeader {
-		return dnsmessage.ResourceHeader{Name: n, Class: dnsmessage.ClassINET}
-	}
-	pack := func(m dnsmessage.Message) []byte {
-		m.Response = true
-		data, err := m.Pack()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return data
-	}
-	from := net.IPv4(192, 168, 1, 20)
-	r := records{}
-	r.read(from, []byte("nonsense"))
-	r.read(from, pack(dnsmessage.Message{Answers: []dnsmessage.Resource{
-		{Header: header(kind), Body: &dnsmessage.PTRResource{PTR: name}},
-		{Header: header(dnsmessage.MustNewName("printer._ipp._tcp.local.")), Body: &dnsmessage.SRVResource{Port: 1, Target: kind}},
-	}}))
-	if len(r[from.String()]) != 1 || len(r.incomplete()) != 1 || r.addresses("0123456789abcdef") != nil {
-		t.Fatal(r)
-	}
-	r.read(from, pack(dnsmessage.Message{Additionals: []dnsmessage.Resource{
-		{Header: header(name), Body: &dnsmessage.SRVResource{Port: 47392, Target: kind}},
-		{Header: header(name), Body: &dnsmessage.TXTResource{TXT: []string{"id=0123456789abcdef"}}},
-	}}))
-	if got := r.addresses("0123456789abcdef"); len(got) != 1 || got[0] != "192.168.1.20:47392" {
-		t.Fatal(got)
-	}
-	if r.addresses("ffffffffffffffff") != nil || len(r.incomplete()) != 0 {
-		t.Fatal(r)
-	}
-}
-
 func TestAnAssistantCannotPutAnotherDeviceInThePhonesPlace(t *testing.T) {
 	p, other := newPhone(t), newPhone(t)
 	a, store := connected(t, p, nobody)
@@ -495,8 +472,8 @@ func TestAnAssistantCannotPutAnotherDeviceInThePhonesPlace(t *testing.T) {
 	if text, failed := a.tool("connect_phone", p.sentence()); failed {
 		t.Fatal(text)
 	}
-	if known, err := store.forget(); !known || err != nil {
-		t.Fatal(known, err)
+	if err := store.forget(); err != nil {
+		t.Fatal(err)
 	}
 	if text, failed := a.tool("connect_phone", other.sentence()); failed {
 		t.Fatal(text)
@@ -516,9 +493,7 @@ func TestOnlyAddressesInTheHomeNetworkAreTried(t *testing.T) {
 
 func TestThePhoneIsFoundBehindAFalseOne(t *testing.T) {
 	p, other := newPhone(t), newPhone(t)
-	a, _ := start(t, newStore(t), func(context.Context, string) []string {
-		return []string{other.address(), p.address()}
-	})
+	a, _ := start(t, newStore(t), at(other.address(), p.address()))
 	if text, failed := a.tool("connect_phone", map[string]any{"code": p.code()}); failed {
 		t.Fatal(text)
 	}
@@ -555,36 +530,116 @@ func TestSeveralProgramsKeepOneFile(t *testing.T) {
 	}
 }
 
-func TestADamagedFileIsNamed(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "phone.json")
+func TestADamagedFileKeepsNobodyOut(t *testing.T) {
+	p, other := newPhone(t), newPhone(t)
 	for _, text := range []string{"{", `{"computer":"x","phone":{"certificate":"abcd","key":"k"}}`} {
-		os.WriteFile(path, []byte(text), 0o600)
-		if _, err := openStoreAt(path); err == nil || !strings.Contains(err.Error(), "damaged") {
-			t.Fatal(text, err)
+		// A program that runs still knows its phone.
+		a, store := connected(t, p, nobody)
+		os.WriteFile(store.path, []byte(text), 0o600)
+		if said, failed := a.tool("connect_phone", other.sentence()); !failed || store.phone().Key != p.key {
+			t.Fatal(said)
+		}
+		// One that starts now lets the user connect the phone again.
+		os.WriteFile(store.path, []byte(text), 0o600)
+		later, err := openStoreAt(store.path)
+		if err != nil || later.phone() != nil {
+			t.Fatal(err)
+		}
+		if err := later.forget(); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
 
-func TestASearchDoesNotGrowWithoutEnd(t *testing.T) {
-	r := records{}
-	for i := range 3000 {
-		from := net.IPv4(10, 0, byte(i>>8), byte(i))
-		for j := range 20 {
-			r.of(from, dnsmessage.MustNewName("x"+strconv.Itoa(j)+"."+service))
-		}
+func TestForgottenWhileThePhoneIsAsked(t *testing.T) {
+	p := newPhone(t)
+	_, store := connected(t, p, nobody)
+	s := newServer(store, io.Discard)
+	s.find = nobody
+	p.mu.Lock()
+	var work sync.WaitGroup
+	work.Go(func() { s.learn(context.Background()) })
+	time.Sleep(100 * time.Millisecond)
+	if err := store.forget(); err != nil {
+		t.Fatal(err)
 	}
-	if len(r) != mostSenders || len(r["10.0.0.7"]) != mostNames || len(r.incomplete()) != mostAsked {
-		t.Fatal(len(r), len(r["10.0.0.7"]), len(r.incomplete()))
+	p.mu.Unlock()
+	work.Wait()
+	if store.phone() != nil {
+		t.Fatal("the phone came back")
 	}
 }
 
-// claim is an answer to the search in which a device says it is the phone with this id.
-func claim(t *testing.T, called, id string, port uint16) []byte {
+func TestADeepAnswerDoesNotGrowTheFile(t *testing.T) {
+	p := newPhone(t)
+	_, store := connected(t, p, nobody)
+	deep := strings.Repeat("[", 5000) + strings.Repeat("0,", 10000) + "0" + strings.Repeat("]", 5000)
+	p.set(func() {
+		p.status = 200
+		p.body = []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"x","y":` + deep + `}]}}`)
+	})
+	s := newServer(store, io.Discard)
+	if _, err := s.learn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(store.path); err != nil || info.Size() > 100_000 {
+		t.Fatal(info.Size(), err)
+	}
+}
+
+func TestALockThatStaysDoesNotHoldForever(t *testing.T) {
+	// A folder with something in it cannot be removed as a lock is.
+	path := filepath.Join(t.TempDir(), "phone.json.lock")
+	os.MkdirAll(filepath.Join(path, "x"), 0o700)
+	old := time.Now().Add(-time.Hour)
+	os.Chtimes(path, old, old)
+	done := make(chan error, 1)
+	go func() {
+		_, err := lock(path)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("two hold the lock")
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("it waits forever")
+	}
+}
+
+func TestASessionThatStartsLeavesThePhoneAlone(t *testing.T) {
+	p := newPhone(t)
+	_, store := connected(t, p, nobody)
+	p.set(func() { p.calls = nil; p.newer = true })
+	a, _ := start(t, store, nobody)
+	a.ask("initialize", map[string]any{})
+	if got := names(a.ask("tools/list", nil)); got != "connect_phone finish_connecting get_board" {
+		t.Fatal(got)
+	}
+	p.set(func() {
+		if len(p.calls) != 0 {
+			t.Fatal(p.calls)
+		}
+	})
+	// Once it is used, a newer Suave's tools are learned.
+	a.next++
+	io.WriteString(a.in, `{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"get_board"}}`+"\n")
+	a.receive()
+	if m := a.receive(); m["method"] != "notifications/tools/list_changed" {
+		t.Fatal(m)
+	}
+	if got := names(a.ask("tools/list", nil)); got != "connect_phone finish_connecting get_board new_tool" {
+		t.Fatal(got)
+	}
+}
+
+// claim is an answer to the search in which a device says it is the phone with this name.
+func claim(t testing.TB, called string, port uint16) []byte {
 	t.Helper()
 	header := dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName(called + "." + service), Class: dnsmessage.ClassINET}
 	m := dnsmessage.Message{Header: dnsmessage.Header{Response: true}, Answers: []dnsmessage.Resource{
 		{Header: header, Body: &dnsmessage.SRVResource{Port: port, Target: header.Name}},
-		{Header: header, Body: &dnsmessage.TXTResource{TXT: []string{"id=" + id}}},
 	}}
 	data, err := m.Pack()
 	if err != nil {
@@ -593,44 +648,48 @@ func claim(t *testing.T, called, id string, port uint16) []byte {
 	return data
 }
 
-func TestAnotherDeviceCannotHideThePhone(t *testing.T) {
+func TestWhatIsTakenForAnAnswer(t *testing.T) {
 	const id = "0123456789abcdef"
-	phone, other := net.IPv4(192, 168, 1, 20), net.IPv4(192, 168, 1, 66)
-	r := records{}
-	for i := range 100 {
-		r.read(other, claim(t, "Suave "+strconv.Itoa(i), id, 1))
+	name := dnsmessage.MustNewName("Suave " + id + "." + service)
+	home := net.IPv4(192, 168, 1, 20)
+	if got := claimed(home, claim(t, "Suave "+id, 47392), name); got != "192.168.1.20:47392" {
+		t.Fatal(got)
 	}
-	r.read(phone, claim(t, "Suave real", id, 47392))
-	r.read(other, claim(t, "Suave real", id, 1))
-	if !slices.Contains(r.addresses(id), "192.168.1.20:47392") {
-		t.Fatal(r.addresses(id))
-	}
-	// What comes from outside the home network is not listened to.
-	r = records{}
-	r.read(net.IPv4(8, 8, 8, 8), claim(t, "Suave far", id, 443))
-	if len(r) != 0 {
-		t.Fatal(r.addresses(id))
+	for _, other := range []string{
+		claimed(home, []byte("nonsense"), name),
+		claimed(home, claim(t, "Suave ffffffffffffffff", 47392), name),
+		claimed(home, claim(t, "Suave "+id, 0), name),
+		// What comes from outside the home network is not listened to.
+		claimed(net.IPv4(8, 8, 8, 8), claim(t, "Suave "+id, 443), name),
+	} {
+		if other != "" {
+			t.Fatal(other)
+		}
 	}
 }
 
 func TestFalseAddressesDoNotHoldUpTheSearch(t *testing.T) {
 	p := newPhone(t)
 	// They take the connection and never say a word.
-	silent, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	silent := make([]string, 0, 41)
+	for range 40 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		silent = append(silent, l.Addr().String())
 	}
-	defer silent.Close()
-	candidates := slices.Repeat([]string{silent.Addr().String()}, 20)
 	began := time.Now()
-	if got := locate(context.Background(), append(candidates, p.address()), p.code()); got != p.address() {
+	if got := at(append(silent, p.address())...)(context.Background(), p.code()); got != p.address() {
 		t.Fatal(got)
 	}
-	if took := time.Since(began); took > reachTime {
+	if took := time.Since(began); took > time.Second {
 		t.Fatal(took)
 	}
-	if got := locate(context.Background(), nil, p.code()); got != "" {
-		t.Fatal(got)
+	// Nor does it go on for longer than it may.
+	if got := at(silent...)(context.Background(), p.code()); got != "" || time.Since(began) > 4*time.Second {
+		t.Fatal(got, time.Since(began))
 	}
 }
 

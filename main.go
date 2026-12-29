@@ -1,5 +1,11 @@
 // Suave-connect lets an assistant on this computer reach the Suave keyboard on a phone in the same
 // network. The assistant starts it and talks to it over standard input and output, as an MCP server.
+//
+//   - server.go: what the assistant asks, and the two tools that connect a phone
+//   - phone.go: the encrypted connection to the phone, which takes no other device for it
+//   - pair.go: connecting a phone for the first time, with the six digits
+//   - discover.go: finding the phone in the network when its address is not known or has changed
+//   - store.go: the one file that keeps the phone and its key
 package main
 
 import (
@@ -47,7 +53,7 @@ func forget(in *os.File) int {
 	}
 	store, err := openStore()
 	if err == nil {
-		_, err = store.forget()
+		err = store.forget()
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "suave-connect:", err)

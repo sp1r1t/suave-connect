@@ -5,29 +5,18 @@ package main
 //
 // Run one at a time, for example:
 //
-//	go test -run '^$' -fuzz FuzzAnnouncement -fuzztime 20m
+//	go test -run '^$' -fuzz FuzzAnnouncement -fuzztime 20m -fuzzminimizetime 10x
 //
 // Without -fuzz, `go test -run Fuzz` runs each once on its starting inputs.
 
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
-	"math/big"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -37,34 +26,19 @@ import (
 // nowhere is an address on this computer where nothing listens.
 const nowhere = "127.0.0.1:1"
 
-func noPhoneFound(context.Context, string) []string { return nil }
-
 // FuzzAnnouncement: any packet that arrives as an answer to the search is read without harm.
 func FuzzAnnouncement(f *testing.F) {
 	name := dnsmessage.MustNewName("Suave 0123456789abcdef." + service)
-	real, _ := (&dnsmessage.Message{
-		Header: dnsmessage.Header{Response: true},
-		Answers: []dnsmessage.Resource{
-			{Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName(service), Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET}, Body: &dnsmessage.PTRResource{PTR: name}},
-			{Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeSRV, Class: dnsmessage.ClassINET}, Body: &dnsmessage.SRVResource{Port: 47392, Target: name}},
-			{Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}, Body: &dnsmessage.TXTResource{TXT: []string{"id=0123456789abcdef"}}},
-		},
-	}).Pack()
-	f.Add(real)
+	f.Add(claim(f, "Suave 0123456789abcdef", 47392))
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, data []byte) {
-		found := records{}
-		found.read(net.IPv4(127, 0, 0, 1), data)
-		found.read(net.IPv4(127, 0, 0, 1), data)
-		found.incomplete()
-		for _, address := range found.addresses("0123456789abcdef") {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil || host != "127.0.0.1" {
-				t.Fatalf("an address that is not the sender's: %q", address)
-			}
+		address := claimed(net.IPv4(127, 0, 0, 1), data, name)
+		if address == "" {
+			return
 		}
-		if len(found) > 1 || len(found["127.0.0.1"]) > mostNames {
-			t.Fatalf("one sender made %d records", len(found["127.0.0.1"]))
+		host, _, err := net.SplitHostPort(address)
+		if err != nil || host != "127.0.0.1" {
+			t.Fatalf("an address that is not the sender's: %q", address)
 		}
 	})
 }
@@ -93,52 +67,19 @@ func FuzzStoreFile(f *testing.F) {
 		store.change(phone.Key, func(kept *Phone) { kept.Address = nowhere })
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		ask(ctx, store, noPhoneFound, "tools/list", nil)
+		ask(ctx, store, nobody, "tools/list", nil)
 		var out bytes.Buffer
 		s := newServer(store, &out)
-		s.find = noPhoneFound
+		s.find = nobody
 		s.answer(ctx, request{ID: json.RawMessage(`1`), Method: "initialize"})
 		s.answer(ctx, request{ID: json.RawMessage(`2`), Method: "tools/list"})
 	})
 }
 
-// answering is a phone on this computer that says whatever it is told to.
-type answering struct {
-	*httptest.Server
-	certificate string
-	mu          sync.Mutex
-	status      int
-	body        []byte
-}
-
-func newAnswering(t testing.TB) *answering {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Suave"}, NotAfter: time.Now().Add(24 * time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(der)
-	p := &answering{certificate: hex.EncodeToString(sum[:]), status: 200}
-	p.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		w.WriteHeader(p.status)
-		w.Write(p.body)
-	}))
-	p.Config.ErrorLog = nil
-	p.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
-	p.StartTLS()
-	t.Cleanup(p.Close)
-	return p
-}
-
 // FuzzPhoneAnswer: whatever the phone answers, the helper passes on JSON or an error and goes on.
 func FuzzPhoneAnswer(f *testing.F) {
-	phone := newAnswering(f)
+	phone := newPhone(f)
+	certificate := hex.EncodeToString(phone.certificate)
 	f.Add(200, []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"get_board"}],"instructions":"x"}}`))
 	f.Add(200, []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"no"}}`))
 	f.Add(401, []byte(``))
@@ -154,12 +95,12 @@ func FuzzPhoneAnswer(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.setPhone(Phone{Address: phone.Listener.Addr().String(), Certificate: phone.certificate, Key: "k"}); err != nil {
+		if err := store.setPhone(Phone{Address: phone.address(), Certificate: certificate, Key: "k"}); err != nil {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
 		s := newServer(store, &out)
-		s.find = noPhoneFound
+		s.find = nobody
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		for _, r := range []request{
@@ -176,7 +117,7 @@ func FuzzPhoneAnswer(f *testing.F) {
 				t.Fatalf("%s: an answer that cannot be sent: %v", r.Method, err)
 			}
 		}
-		if kept := store.phone(); kept == nil || kept.Key != "k" || kept.Certificate != phone.certificate {
+		if kept := store.phone(); kept == nil || kept.Key != "k" || kept.Certificate != certificate {
 			t.Fatalf("an answer changed which phone is connected")
 		}
 	})
@@ -206,7 +147,7 @@ func FuzzAssistantLine(f *testing.F) {
 		}
 		var out bytes.Buffer
 		s := newServer(store, &out)
-		s.find = noPhoneFound
+		s.find = nobody
 		s.serve(bytes.NewReader(append(bytes.ReplaceAll(line, []byte("\n"), []byte(" ")), '\n')))
 		for _, answer := range bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n")) {
 			if len(answer) > 0 && !json.Valid(answer) {
@@ -228,7 +169,7 @@ func FuzzCode(f *testing.F) {
 		}
 		var out bytes.Buffer
 		s := newServer(store, &out)
-		s.find = noPhoneFound
+		s.find = nobody
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		s.connect(ctx, nowhere, code)
@@ -257,7 +198,7 @@ func FuzzOtherPhone(f *testing.F) {
 		}
 		var out bytes.Buffer
 		s := newServer(store, &out)
-		s.find = noPhoneFound
+		s.find = nobody
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		s.connect(ctx, address, code)
