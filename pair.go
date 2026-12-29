@@ -19,6 +19,10 @@ import (
 // number of each side, and the user compares them. Somebody in between has another certificate, so the
 // digits differ. This computer sends a commitment to its number first and the number itself only after
 // it knows the phone's, so nobody can try numbers until the digits match.
+//
+// The digits protect the phone: only the user's tap lets a computer in. This computer is protected by the
+// code the user brings from the phone's screen, the beginning of the certificate's fingerprint. Without it,
+// anything in the network could pose as the phone and simply say it was allowed.
 
 type pairing struct {
 	address     string
@@ -61,13 +65,13 @@ func (p *pairing) step(ctx context.Context, message map[string]string) (map[stri
 }
 
 // startPairing gets as far as the six digits.
-func startPairing(ctx context.Context, address, computer string) (*pairing, error) {
+func startPairing(ctx context.Context, address, code, computer string) (*pairing, error) {
 	name, err := os.Hostname()
 	if err != nil || name == "" {
 		name = "Computer"
 	}
 	p := &pairing{address: address}
-	p.client = client(&p.certificate)
+	p.client = client(code, &p.certificate)
 	nonce := random(32)
 	asked, err := p.step(ctx, map[string]string{
 		"step": "ask", "computer": computer, "name": name,

@@ -18,8 +18,11 @@ const (
 
 var multicast = &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
 
-// finder looks for phones that offer Suave in this network and returns their addresses. With an id,
-// only the phone whose certificate's fingerprint begins with it.
+// idLength is how much of its certificate's fingerprint a phone announces, in hexadecimal digits.
+const idLength = 16
+
+// finder looks for the phone with this id in the network and returns the addresses that claim to be it.
+// Anybody can claim that; the certificate decides.
 type finder func(ctx context.Context, id string) []string
 
 // findPhones asks with multicast DNS, which Android answers. Some networks do not pass it on; then
@@ -97,7 +100,6 @@ func findPhones(ctx context.Context, id string) []string {
 	send(everybody)
 
 	seen := records{}
-	// Without an id every phone counts, so the whole time is used.
 	for {
 		select {
 		case <-ctx.Done():
@@ -109,7 +111,7 @@ func findPhones(ctx context.Context, id string) []string {
 			}
 		case p := <-packets:
 			seen.read(p.from, p.data)
-			if found := seen.addresses(id); id != "" && len(found) > 0 {
+			if found := seen.addresses(id); len(found) > 0 {
 				return found
 			}
 		}
@@ -174,7 +176,7 @@ func (r records) incomplete() (names []dnsmessage.Name) {
 
 func (r records) addresses(id string) (found []string) {
 	for _, phone := range r {
-		if phone.port != 0 && phone.id != "" && (id == "" || phone.id == id) {
+		if phone.port != 0 && phone.id != "" && phone.id == id {
 			found = append(found, net.JoinHostPort(phone.from.String(), strconv.Itoa(int(phone.port))))
 		}
 	}

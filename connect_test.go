@@ -67,6 +67,13 @@ func newPhone(t *testing.T) *fakePhone {
 
 func (p *fakePhone) address() string { return p.Listener.Addr().String() }
 
+func (p *fakePhone) code() string { return hex.EncodeToString(p.certificate)[:codeLength] }
+
+func (p *fakePhone) sentence() map[string]any {
+	c := p.code()
+	return map[string]any{"address": p.address(), "code": strings.ToUpper(c[:4]) + "-" + c[4:]}
+}
+
 func (p *fakePhone) serve(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -236,7 +243,7 @@ func connected(t *testing.T, p *fakePhone, find finder) (*assistant, *Store) {
 	t.Helper()
 	store := newStore(t)
 	a, _ := start(t, store, find)
-	if text, failed := a.tool("connect_phone", map[string]any{"address": p.address()}); failed {
+	if text, failed := a.tool("connect_phone", p.sentence()); failed {
 		t.Fatal(text)
 	}
 	p.set(func() { p.answer = "allowed" })
@@ -272,7 +279,7 @@ func TestConnectingAPhone(t *testing.T) {
 	text, _ := a.tool("get_board", nil)
 	contains(t, text, "connect_phone")
 
-	text, _ = a.tool("connect_phone", map[string]any{"address": p.address()})
+	text, _ = a.tool("connect_phone", p.sentence())
 	contains(t, text, p.digits[:3]+" "+p.digits[3:])
 	text, _ = a.tool("finish_connecting", nil)
 	contains(t, text, "not answered")
@@ -303,7 +310,7 @@ func TestSomebodyInBetweenShowsOtherDigits(t *testing.T) {
 	phone, other := newPhone(t), newPhone(t)
 	seen := ""
 	for _, p := range []*fakePhone{phone, other} {
-		started, err := startPairing(context.Background(), p.address(), "ab")
+		started, err := startPairing(context.Background(), p.address(), p.code(), "ab")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -314,15 +321,55 @@ func TestSomebodyInBetweenShowsOtherDigits(t *testing.T) {
 	}
 }
 
+func TestSomethingThatPosesAsThePhone(t *testing.T) {
+	p, other := newPhone(t), newPhone(t)
+	// It would let anybody in at once, without the user having seen anything.
+	other.answer = "allowed"
+	store := newStore(t)
+	a, _ := start(t, store, func(context.Context, string) []string { return []string{other.address()} })
+	for _, how := range []map[string]any{
+		{"address": other.address(), "code": p.code()},
+		{"code": p.code()},
+	} {
+		text, failed := a.tool("connect_phone", how)
+		contains(t, text, "not the phone")
+		if !failed || other.digits != "" {
+			t.Fatal("it was asked")
+		}
+	}
+	for _, code := range []string{"", "3f2a", p.code()[:18], p.code() + "00", "zzzz-zzzz-zzzz-zzzz-zzzz"} {
+		text, _ := a.tool("connect_phone", map[string]any{"address": other.address(), "code": code})
+		contains(t, text, "five groups")
+	}
+	if _, failed := a.tool("finish_connecting", nil); !failed || store.phone() != nil {
+		t.Fatal("connected to something else")
+	}
+}
+
+func TestThePhoneIsFoundByItsCode(t *testing.T) {
+	p := newPhone(t)
+	a, _ := start(t, newStore(t), func(_ context.Context, id string) []string {
+		if id != p.code()[:idLength] {
+			t.Errorf("looked for %q", id)
+		}
+		return []string{p.address()}
+	})
+	text, failed := a.tool("connect_phone", map[string]any{"code": p.code()})
+	if failed {
+		t.Fatal(text)
+	}
+	contains(t, text, p.digits[:3])
+}
+
 func TestRefusedOrNotExpected(t *testing.T) {
 	p := newPhone(t)
 	p.open = false
 	store := newStore(t)
 	a, _ := start(t, store, nobody)
-	text, failed := a.tool("connect_phone", map[string]any{"address": p.address()})
+	text, failed := a.tool("connect_phone", p.sentence())
 	contains(t, text, "Add a computer")
 	p.set(func() { p.open = true; p.answer = "refused" })
-	a.tool("connect_phone", map[string]any{"address": p.address()})
+	a.tool("connect_phone", p.sentence())
 	text, failed = a.tool("finish_connecting", nil)
 	contains(t, text, "refused")
 	if !failed || store.phone() != nil {
@@ -417,7 +464,7 @@ func TestAnswersInTheNetworkAreRead(t *testing.T) {
 		{Header: header(kind), Body: &dnsmessage.PTRResource{PTR: name}},
 		{Header: header(dnsmessage.MustNewName("printer._ipp._tcp.local.")), Body: &dnsmessage.SRVResource{Port: 1, Target: kind}},
 	}}))
-	if len(r) != 1 || len(r.incomplete()) != 1 || r.addresses("") != nil {
+	if len(r) != 1 || len(r.incomplete()) != 1 || r.addresses("0123456789abcdef") != nil {
 		t.Fatal(r)
 	}
 	r.read(from, pack(dnsmessage.Message{Additionals: []dnsmessage.Resource{

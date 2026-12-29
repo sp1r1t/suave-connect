@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -172,9 +173,10 @@ func (s *server) answer(ctx context.Context, r request) (any, error) {
 		case "connect_phone":
 			var a struct {
 				Address string `json:"address"`
+				Code    string `json:"code"`
 			}
 			json.Unmarshal(p.Arguments, &a)
-			return s.connect(ctx, strings.TrimSpace(a.Address)), nil
+			return s.connect(ctx, strings.TrimSpace(a.Address), a.Code), nil
 		case "finish_connecting":
 			return s.finish(ctx), nil
 		}
@@ -224,7 +226,7 @@ var ownTools = []any{
 		"name":  "connect_phone",
 		"title": "Connect a phone",
 		"description": "Starts connecting this computer to Suave on the user's phone. Only needed once, or after the user removed this computer. " +
-			"In Suave the user opens Connect an assistant, switches on Home network, and taps Add a computer, which shows the phone's address. " +
+			"In Suave the user opens Connect an assistant, switches on Home network, and taps Add a computer, which shows the phone's address and code. " +
 			"Returns six digits: show them to the user, then call finish_connecting.",
 		"inputSchema": map[string]any{
 			"type": "object",
@@ -233,7 +235,12 @@ var ownTools = []any{
 					"type":        "string",
 					"description": "The address Suave shows, for example 192.168.1.20:47392. Left out, the phone is looked for in the network.",
 				},
+				"code": map[string]any{
+					"type":        "string",
+					"description": "The code Suave shows with the address: five groups of four characters. It makes sure that this is the user's phone.",
+				},
 			},
+			"required":             []string{"code"},
 			"additionalProperties": false,
 		},
 		"annotations": map[string]any{"readOnlyHint": false, "openWorldHint": false},
@@ -292,32 +299,35 @@ func (s *server) learn(ctx context.Context) (*Phone, error) {
 	return s.store.phone(), nil
 }
 
-func (s *server) connect(ctx context.Context, address string) map[string]any {
+func (s *server) connect(ctx context.Context, address, written string) map[string]any {
 	s.pairMu.Lock()
 	defer s.pairMu.Unlock()
+	code := strings.ToLower(strings.NewReplacer("-", "", " ", "").Replace(written))
+	if _, err := hex.DecodeString(code); err != nil || len(code) != codeLength {
+		return says("The code is five groups of four characters, as in 3f2a-91bc-07de-55a0-c418. Ask the user for the one Suave shows after Add a computer.", true)
+	}
 	if address == "" {
-		found := s.find(ctx, "")
-		switch len(found) {
-		case 0:
-			return says("No phone was found in the network. Ask the user for the address Suave shows after Add a computer, and call connect_phone with it. "+offInSuave, true)
-		case 1:
-			address = found[0]
-		default:
-			return says("Several phones were found: "+strings.Join(found, ", ")+". Ask the user which address Suave shows on the right one.", true)
+		found := s.find(ctx, code[:idLength])
+		if len(found) == 0 {
+			return says("The phone was not found in the network. Ask the user for the address Suave shows after Add a computer, and call connect_phone with it. "+offInSuave, true)
 		}
+		address = found[0]
 	}
 	if _, _, err := net.SplitHostPort(address); err != nil {
 		return says("The address needs its port, as in 192.168.1.20:47392. Suave shows it after Add a computer.", true)
 	}
-	started, err := startPairing(ctx, address, s.store.computer())
+	started, err := startPairing(ctx, address, code, s.store.computer())
 	if err != nil {
-		var code status
-		errors.As(err, &code)
-		switch code {
+		if errors.Is(err, errOtherPhone) {
+			return says("What answered at "+address+" is not the phone this code belongs to. Compare the address and the code with what Suave shows. If both are right, something else in the network has the phone's address.", true)
+		}
+		var answered status
+		errors.As(err, &answered)
+		switch answered {
 		case http.StatusForbidden:
 			return says(`Suave is not waiting for a computer. Ask the user to tap "Add a computer" in Suave under Connect an assistant, then try again.`, true)
 		case http.StatusConflict:
-			return says("Another request is waiting on the phone. Ask the user to answer it, then try again.", true)
+			return says("Another request is already waiting on the phone, and it is not this one. Ask the user to tap Refuse there and then Add a computer again. Then try again.", true)
 		}
 		return says(explain(err), true)
 	}

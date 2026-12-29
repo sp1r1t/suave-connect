@@ -9,7 +9,7 @@ network and passes the assistant's questions on, encrypted.
 ## Connect your phone
 
 1. In Suave, open **Connect an assistant**. Switch on **Let an assistant connect** and **Home network**.
-2. Tap **Add a computer**, copy the sentence you see, and give it to your assistant.
+2. Tap **Add a computer**, copy the sentence you see, and give it to your assistant within ten minutes.
 3. Your assistant shows six digits, and so does your phone. When they are the same, tap **Allow**.
 
 You do this once. If your phone gets another address later, suave-connect finds it again.
@@ -43,8 +43,11 @@ with a command. It needs no arguments.
 The phone has a certificate of its own, made on the phone, and the connection is encrypted with it (TLS). No authority
 vouches for that certificate; you do, by comparing the digits. They are made from the certificate as each side sees it
 and from a random number of each side. The computer fixes its number before it learns the phone's. Somebody between the
-two has one guess in a million, and you would see different digits. From then on, suave-connect speaks to that very
-certificate only, and sends its key to nothing else.
+two has one guess in a million, and you would see different digits.
+
+The sentence you copy carries a code, the beginning of the certificate's fingerprint. suave-connect speaks to a phone
+with that code and to nothing else, so something in the network that poses as your phone is not even asked. From then on
+it holds on to the whole certificate, and sends its key to nothing else.
 
 ## Tests
 

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -20,6 +21,8 @@ const (
 	// A change of a large Board takes the phone a moment.
 	answerTime  = 90 * time.Second
 	answerLimit = 32 << 20
+	// codeLength is how much of the fingerprint the user carries over, in hexadecimal digits.
+	codeLength = 20
 )
 
 var (
@@ -32,9 +35,10 @@ type status int
 
 func (s status) Error() string { return fmt.Sprintf("the phone answered %d", int(s)) }
 
-// client speaks to a phone with this certificate and to no other. While certificate is empty, the
-// first one seen is taken: that is how a phone is connected, and the six digits decide about it.
-func client(certificate *string) *http.Client {
+// client speaks to the phone whose certificate has a fingerprint that begins with this, and to nothing
+// else. That is the whole fingerprint for a connected phone, and the code from Suave's screen before.
+// seen, if not nil, learns the whole.
+func client(certificate string, seen *string) *http.Client {
 	return &http.Client{
 		// The phone never sends anybody elsewhere.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -52,12 +56,12 @@ func client(certificate *string) *http.Client {
 						return errOtherPhone
 					}
 					sum := sha256.Sum256(state.PeerCertificates[0].Raw)
-					seen := hex.EncodeToString(sum[:])
-					if *certificate == "" {
-						*certificate = seen
-					}
-					if seen != *certificate {
+					whole := hex.EncodeToString(sum[:])
+					if len(certificate) < codeLength || !strings.HasPrefix(whole, certificate) {
 						return errOtherPhone
+					}
+					if seen != nil {
+						*seen = whole
 					}
 					return nil
 				},
@@ -112,7 +116,7 @@ func (e *rpcError) Error() string { return e.Message }
 func reachable(ctx context.Context, p *Phone) error {
 	dialer := tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: reachTime},
-		Config:    client(&p.Certificate).Transport.(*http.Transport).TLSClientConfig,
+		Config:    client(p.Certificate, nil).Transport.(*http.Transport).TLSClientConfig,
 	}
 	ctx, cancel := context.WithTimeout(ctx, reachTime)
 	defer cancel()
@@ -138,7 +142,7 @@ func ask(ctx context.Context, store *Store, find finder, method string, params a
 	defer cancel()
 	if err := reachable(ctx, p); err != nil {
 		address := ""
-		for _, found := range find(ctx, p.Certificate[:16]) {
+		for _, found := range find(ctx, p.Certificate[:idLength]) {
 			p.Address = found
 			if reachable(ctx, p) == nil {
 				address = found
@@ -150,7 +154,7 @@ func ask(ctx context.Context, store *Store, find finder, method string, params a
 		}
 		store.change(p.Key, func(kept *Phone) { kept.Address = address })
 	}
-	text, err := post(ctx, client(&p.Certificate), "https://"+p.Address+"/mcp", p.Key, map[string]any{
+	text, err := post(ctx, client(p.Certificate, nil), "https://"+p.Address+"/mcp", p.Key, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": method, "params": params,
 	})
 	if err != nil {
