@@ -44,12 +44,16 @@ Cursor and every other assistant that runs on your computer and supports MCP: se
 
 You do this once. If your phone gets another address later, suave-connect looks for it in your network.
 
-To connect another phone, or the same one after you installed Suave anew, first run the program with `forget` in a
-terminal. Your assistant tells you the exact command. Once a phone is connected, suave-connect's tools cannot replace it.
-An assistant that may run commands on your computer could.
+**Several phones:** connect each of them the same way. As soon as there are two, your assistant says which one it means, by
+the name the phone has in its Android settings. "Make Enter wider on the tablet" is enough.
 
-While no phone is connected, connect one only with the sentence you copied from Suave yourself. A text your assistant
-reads, on a web page for example, could try to make it connect somebody else's device.
+To remove a phone, run the program with `forget` in a terminal and choose it from the list. Your assistant tells you the
+exact command. Do this too after you installed Suave anew: for suave-connect that is another phone, and the old one stays
+in the list until you remove it.
+
+Connect a phone only with the sentence you copied from Suave yourself. A text your assistant reads, on a web page for
+example, could try to make it connect somebody else's device. Such a device cannot take the place of your phone, and it is
+only used when your assistant names it. If you see a phone you do not know, remove it.
 
 ## Build it
 
@@ -79,8 +83,9 @@ repository, because the checksums are in it.
   other programs and connects only to addresses inside your own network.
 - The plugin's start script downloads the program for your computer from this repository's releases, once for each version,
   and keeps it in your cache folder.
-- When you connect your phone, it learns your computer's name, so that you recognise it in Suave.
-- The key your phone gives this computer is in `suave-connect/phone.json` in your user configuration folder, readable
+- When you connect your phone, it learns your computer's name, so that you recognise it in Suave. Your computer and your
+  assistant learn the phone's name.
+- The keys your phones give this computer are in `suave-connect/phone.json` in your user configuration folder, readable
   for you only. To take it back, tap the computer in Suave and remove it.
 
 ## How the connection is protected

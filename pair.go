@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
+	"unicode"
 )
 
 // Connecting a phone the user has not connected before.
@@ -92,6 +94,20 @@ func startPairing(ctx context.Context, address, code, computer string) (*pairing
 	return p, err
 }
 
+// calledItself is the name a phone gives, without anything that could pose as more than a name.
+func calledItself(name string) string {
+	kept := []rune(strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune(" -_.'", r) {
+			return r
+		}
+		return -1
+	}, name)))
+	if len(kept) == 0 {
+		return "Phone"
+	}
+	return strings.TrimSpace(string(kept[:min(len(kept), 40)]))
+}
+
 // wait returns the connected phone, or nil while the user has not answered within the time.
 func (p *pairing) wait(ctx context.Context, patience time.Duration) (*Phone, error) {
 	for end := time.Now().Add(patience); ; {
@@ -107,7 +123,10 @@ func (p *pairing) wait(ctx context.Context, patience time.Duration) (*Phone, err
 		case answer["state"] == "refused":
 			return nil, errRefused
 		case answer["state"] == "allowed" && answer["key"] != "":
-			return &Phone{Address: p.address, Certificate: p.certificate, Key: answer["key"]}, nil
+			return &Phone{
+				Name: calledItself(answer["name"]), Since: time.Now(),
+				Address: p.address, Certificate: p.certificate, Key: answer["key"],
+			}, nil
 		}
 		if time.Now().After(end) {
 			return nil, nil

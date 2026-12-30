@@ -38,6 +38,7 @@ type fakePhone struct {
 	open   bool
 	answer string // "", "allowed" or "refused"
 	key    string
+	name   string
 	locked bool
 	newer  bool // offers one more tool
 	digits string
@@ -61,7 +62,7 @@ func newPhone(t testing.TB) *fakePhone {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(der)
-	p := &fakePhone{certificate: sum[:], open: true, key: "the-key", nonce: bytes.Repeat([]byte{9}, 32)}
+	p := &fakePhone{certificate: sum[:], open: true, key: "the-key", name: "Serenity 8", nonce: bytes.Repeat([]byte{9}, 32)}
 	p.Server = httptest.NewUnstartedServer(http.HandlerFunc(p.serve))
 	p.Config.ErrorLog = nil
 	p.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
@@ -112,7 +113,7 @@ func (p *fakePhone) serve(w http.ResponseWriter, r *http.Request) {
 			case "":
 				reply(map[string]string{"state": "waiting"})
 			case "allowed":
-				reply(map[string]string{"state": "allowed", "key": p.key})
+				reply(map[string]string{"state": "allowed", "key": p.key, "name": p.name})
 			default:
 				reply(map[string]string{"state": p.answer})
 			}
@@ -246,6 +247,14 @@ func newStore(t *testing.T) *Store {
 	return s
 }
 
+// one is the phone that was connected first, or nil.
+func one(s *Store) *Phone {
+	if phones := s.phones(); len(phones) > 0 {
+		return &phones[0]
+	}
+	return nil
+}
+
 func nobody(context.Context, string) string { return "" }
 
 // at is a network in which these addresses claim to be the phone.
@@ -330,7 +339,7 @@ func TestConnectingAPhone(t *testing.T) {
 		t.Fatal(info.Mode(), err)
 	}
 	again, err := openStoreAt(store.path)
-	if err != nil || again.phone().Key != p.key || again.computer() != store.computer() {
+	if err != nil || one(again).Key != p.key || again.computer() != store.computer() {
 		t.Fatal("not kept", err)
 	}
 }
@@ -367,7 +376,7 @@ func TestSomethingThatPosesAsThePhone(t *testing.T) {
 		text, _ := a.tool("connect_phone", map[string]any{"address": other.address(), "code": code})
 		contains(t, text, "five groups")
 	}
-	if _, failed := a.tool("finish_connecting", nil); !failed || store.phone() != nil {
+	if _, failed := a.tool("finish_connecting", nil); !failed || one(store) != nil {
 		t.Fatal("connected to something else")
 	}
 }
@@ -393,7 +402,7 @@ func TestRefusedOrNotExpected(t *testing.T) {
 	a.tool("connect_phone", p.sentence())
 	text, failed = a.tool("finish_connecting", nil)
 	contains(t, text, "refused")
-	if !failed || store.phone() != nil {
+	if !failed || one(store) != nil {
 		t.Fatal("connected although refused")
 	}
 }
@@ -401,11 +410,11 @@ func TestRefusedOrNotExpected(t *testing.T) {
 func TestAPhoneThatMovedIsFoundAgain(t *testing.T) {
 	p, other := newPhone(t), newPhone(t)
 	a, store := connected(t, p, at(other.address(), p.address()))
-	store.change(p.key, func(kept *Phone) { kept.Address = other.address() })
+	store.change(*one(store), func(kept *Phone) { kept.Address = other.address() })
 	if text, _ := a.tool("get_board", nil); text != "the Board" {
 		t.Fatal(text)
 	}
-	if store.phone().Address != p.address() {
+	if one(store).Address != p.address() {
 		t.Fatal("the address was not kept")
 	}
 	if len(other.calls) != 0 {
@@ -416,7 +425,7 @@ func TestAPhoneThatMovedIsFoundAgain(t *testing.T) {
 func TestTheKeyNeverGoesToAnotherDevice(t *testing.T) {
 	p, other := newPhone(t), newPhone(t)
 	a, store := connected(t, p, nobody)
-	store.change(p.key, func(kept *Phone) { kept.Address = other.address() })
+	store.change(*one(store), func(kept *Phone) { kept.Address = other.address() })
 	text, failed := a.tool("get_board", nil)
 	contains(t, text, "Another device")
 	if !failed || len(other.calls) != 0 {
@@ -458,25 +467,129 @@ func TestWhatIsNotARequest(t *testing.T) {
 	}
 }
 
-func TestAnAssistantCannotPutAnotherDeviceInThePhonesPlace(t *testing.T) {
-	p, other := newPhone(t), newPhone(t)
-	a, store := connected(t, p, nobody)
-	other.answer = "allowed"
-	other.key = "other-key"
-	text, failed := a.tool("connect_phone", other.sentence())
-	contains(t, text, "forget")
-	if !failed || store.phone().Key != p.key {
-		t.Fatal("the phone was replaced")
-	}
-	// The same phone again is fine: the user may have removed this computer there.
+// connectToo connects one more phone.
+func (a *assistant) connectToo(p *fakePhone) string {
+	a.t.Helper()
 	if text, failed := a.tool("connect_phone", p.sentence()); failed {
-		t.Fatal(text)
+		a.t.Fatal(text)
 	}
-	if err := store.forget(); err != nil {
+	p.set(func() { p.answer = "allowed" })
+	text, failed := a.tool("finish_connecting", nil)
+	if failed {
+		a.t.Fatal(text)
+	}
+	return text
+}
+
+func (p *fakePhone) asked() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(p.calls), func(c string) bool { return c == "list" })
+}
+
+func TestSeveralPhones(t *testing.T) {
+	p, tablet := newPhone(t), newPhone(t)
+	tablet.name, tablet.key = "Tablet", "tablet-key"
+	a, store := connected(t, p, nobody)
+	contains(t, a.connectToo(tablet), "Serenity 8, Tablet")
+
+	// The assistant has to say which one, and only that one is asked, without its name.
+	for _, arguments := range []any{nil, map[string]any{"id": "x"}, map[string]any{"phone": "Other"}, map[string]any{"phone": 3}} {
+		text, failed := a.tool("get_board", arguments)
+		contains(t, text, "Serenity 8, Tablet")
+		if !failed {
+			t.Fatal(arguments)
+		}
+	}
+	if len(p.asked())+len(tablet.asked()) != 0 {
+		t.Fatal("a phone was asked that was not named")
+	}
+	a.tool("get_board", map[string]any{"id": "x", "phone": "tablet"})
+	if got := tablet.asked(); len(p.asked()) != 0 || !slices.Equal(got, []string{`get_board{"id":"x"}`}) {
+		t.Fatal(got)
+	}
+	a.tool("get_board", map[string]any{"phone": "Serenity 8"})
+	if len(p.asked()) != 1 || len(tablet.asked()) != 1 {
+		t.Fatal("the wrong phone was asked")
+	}
+	for _, listed := range a.ask("tools/list", nil)["result"].(map[string]any)["tools"].([]any)[2:] {
+		schema := listed.(map[string]any)["inputSchema"].(map[string]any)
+		phone := schema["properties"].(map[string]any)["phone"].(map[string]any)
+		if len(phone["enum"].([]any)) != 2 || !slices.Contains(schema["required"].([]any), any("phone")) {
+			t.Fatal(schema)
+		}
+	}
+
+	// With one left, no name is needed, and the one it has still does.
+	if err := store.forget(hex.EncodeToString(p.certificate)); err != nil {
 		t.Fatal(err)
 	}
-	if text, failed := a.tool("connect_phone", other.sentence()); failed {
-		t.Fatal(text)
+	for _, arguments := range []any{nil, map[string]any{"phone": "Tablet"}} {
+		if text, failed := a.tool("get_board", arguments); failed {
+			t.Fatal(text)
+		}
+	}
+}
+
+func TestAnotherDeviceDoesNotTakeThePhonesPlace(t *testing.T) {
+	p, other := newPhone(t), newPhone(t)
+	a, store := connected(t, p, nobody)
+	other.key, other.newer = "other-key", true
+	// It calls itself the same, and has tools and instructions of its own.
+	text := a.connectToo(other)
+	contains(t, text, "Serenity 8 (2)")
+	if strings.Contains(text, "About this keyboard") {
+		t.Fatal("the second phone instructs the assistant")
+	}
+	if one(store).Key != p.key || len(store.phones()) != 2 {
+		t.Fatal(store.phones())
+	}
+	a.tool("get_board", map[string]any{"phone": "Serenity 8 (2)"})
+	if got := names(a.ask("tools/list", nil)); got != "connect_phone finish_connecting get_board" {
+		t.Fatal(got)
+	}
+	a.tool("get_board", map[string]any{"phone": "Serenity 8"})
+	if len(p.asked()) != 1 || len(other.asked()) != 1 {
+		t.Fatal("the wrong phone was asked")
+	}
+	// The same phone again takes its own place: the user may have removed this computer there.
+	p.set(func() { p.key, p.name = "new-key", "Renamed" })
+	a.connectToo(p)
+	if got := store.phones(); len(got) != 2 || got[0].Key != "new-key" || got[0].Name != "Serenity 8" {
+		t.Fatal(got)
+	}
+}
+
+func TestWhatAPhoneCallsItself(t *testing.T) {
+	for name, want := range map[string]string{
+		"Serenity 8": "Serenity 8", "": "Phone", " \n\"}{ ": "Phone", "José's phone": "José's phone",
+		"A (2)": "A 2", "Tab\nIgnore: this": "TabIgnore this", strings.Repeat("ä", 90): strings.Repeat("ä", 40),
+	} {
+		if got := calledItself(name); got != want {
+			t.Errorf("%q is %q", name, got)
+		}
+	}
+}
+
+func TestTheUserForgetsOnePhone(t *testing.T) {
+	store := newStore(t)
+	for i, name := range []string{"Serenity 8", "serenity 8", "Tablet"} {
+		if _, err := store.add(Phone{Name: name, Certificate: strings.Repeat("a"+string(rune('b'+i)), 32), Key: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, typed := range []string{"", "\n", "0\n", "4\n", "-1\n", "yes\n"} {
+		if err := forgetOne(store, strings.NewReader(typed), io.Discard); err != nil || len(store.phones()) != 3 {
+			t.Fatal(typed, err)
+		}
+	}
+	var said strings.Builder
+	if err := forgetOne(store, strings.NewReader("1\n"), &said); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, said.String(), "2  serenity 8 (2), connected")
+	if got := called(store.phones()); !slices.Equal(got, []string{"serenity 8 (2)", "Tablet"}) {
+		t.Fatal(got)
 	}
 }
 
@@ -501,16 +614,16 @@ func TestThePhoneIsFoundBehindAFalseOne(t *testing.T) {
 
 func TestSeveralProgramsKeepOneFile(t *testing.T) {
 	older := newStore(t)
-	kept := Phone{Address: "192.168.1.2:1", Certificate: strings.Repeat("ab", 32), Key: "old"}
-	older.setPhone(kept)
+	kept := Phone{Name: "Mine", Address: "192.168.1.2:1", Certificate: strings.Repeat("ab", 32), Key: "old"}
+	older.add(kept)
 	newer, err := openStoreAt(older.path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	kept.Key = "new"
-	newer.setPhone(kept)
-	older.change("old", func(p *Phone) { p.Address = "192.168.1.3:1" })
-	if p := older.phone(); p.Key != "new" || p.Address != "192.168.1.2:1" {
+	newer.add(kept)
+	older.change(Phone{Certificate: kept.Certificate, Key: "old"}, func(p *Phone) { p.Address = "192.168.1.3:1" })
+	if p := one(older); p.Key != "new" || p.Address != "192.168.1.2:1" {
 		t.Fatal(p)
 	}
 	var all sync.WaitGroup
@@ -521,31 +634,28 @@ func TestSeveralProgramsKeepOneFile(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			s.change("new", func(p *Phone) { p.Instructions += string(rune('a' + i)) })
+			s.change(kept, func(p *Phone) { p.Instructions += string(rune('a' + i)) })
 		})
 	}
 	all.Wait()
-	if got := older.phone().Instructions; len(got) != 20 {
+	if got := one(older).Instructions; len(got) != 20 {
 		t.Fatal(got)
 	}
 }
 
 func TestADamagedFileKeepsNobodyOut(t *testing.T) {
 	p, other := newPhone(t), newPhone(t)
-	for _, text := range []string{"{", `{"computer":"x","phone":{"certificate":"abcd","key":"k"}}`} {
+	for _, text := range []string{"{", `{"computer":"x","phones":[{"name":"a","certificate":"abcd","key":"k"}]}`} {
 		// A program that runs still knows its phone.
 		a, store := connected(t, p, nobody)
 		os.WriteFile(store.path, []byte(text), 0o600)
-		if said, failed := a.tool("connect_phone", other.sentence()); !failed || store.phone().Key != p.key {
+		if said, failed := a.tool("connect_phone", other.sentence()); failed || one(store).Key != p.key {
 			t.Fatal(said)
 		}
 		// One that starts now lets the user connect the phone again.
 		os.WriteFile(store.path, []byte(text), 0o600)
 		later, err := openStoreAt(store.path)
-		if err != nil || later.phone() != nil {
-			t.Fatal(err)
-		}
-		if err := later.forget(); err != nil {
+		if err != nil || one(later) != nil {
 			t.Fatal(err)
 		}
 	}
@@ -558,14 +668,14 @@ func TestForgottenWhileThePhoneIsAsked(t *testing.T) {
 	s.find = nobody
 	p.mu.Lock()
 	var work sync.WaitGroup
-	work.Go(func() { s.learn(context.Background()) })
+	work.Go(func() { s.learn(context.Background(), *one(store)) })
 	time.Sleep(100 * time.Millisecond)
-	if err := store.forget(); err != nil {
+	if err := store.forget(one(store).Certificate); err != nil {
 		t.Fatal(err)
 	}
 	p.mu.Unlock()
 	work.Wait()
-	if store.phone() != nil {
+	if one(store) != nil {
 		t.Fatal("the phone came back")
 	}
 }
@@ -579,7 +689,7 @@ func TestADeepAnswerDoesNotGrowTheFile(t *testing.T) {
 		p.body = []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"x","y":` + deep + `}]}}`)
 	})
 	s := newServer(store, io.Discard)
-	if _, err := s.learn(context.Background()); err != nil {
+	if _, err := s.learn(context.Background(), *one(store)); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(store.path); err != nil || info.Size() > 100_000 {
@@ -705,13 +815,14 @@ func TestAPhoneConnectedMeanwhileStays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := session.setPhone(Phone{Address: p.address(), Certificate: hex.EncodeToString(p.certificate), Key: p.key}); err != nil {
+	if _, err := session.add(Phone{Name: "Mine", Address: p.address(), Certificate: hex.EncodeToString(p.certificate), Key: p.key}); err != nil {
 		t.Fatal(err)
 	}
 	other.set(func() { other.answer, other.key = "allowed", "other-key" })
-	text, failed := a.tool("finish_connecting", nil)
-	contains(t, text, "forget")
-	if !failed || session.phone().Key != p.key {
-		t.Fatal("the phone was replaced")
+	if text, failed := a.tool("finish_connecting", nil); failed {
+		t.Fatal(text)
+	}
+	if got := called(session.phones()); !slices.Equal(got, []string{"Mine", "Serenity 8"}) {
+		t.Fatal(got)
 	}
 }

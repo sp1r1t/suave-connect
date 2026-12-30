@@ -113,7 +113,7 @@ func (e *rpcError) Error() string { return e.Message }
 
 // reachable tells whether something listens at the address. A request that may change something is
 // only ever sent once, so where the phone is has to be clear before.
-func reachable(ctx context.Context, p *Phone) error {
+func reachable(ctx context.Context, p Phone) error {
 	dialer := tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: reachTime},
 		Config:    client(p.Certificate, nil).Transport.(*http.Transport).TLSClientConfig,
@@ -131,13 +131,8 @@ func reachable(ctx context.Context, p *Phone) error {
 	return nil
 }
 
-// ask sends a request to the connected phone and looks for it in the network when it is not where
-// it was.
-func ask(ctx context.Context, store *Store, find finder, method string, params any) (json.RawMessage, error) {
-	p := store.phone()
-	if p == nil {
-		return nil, errNotConnected
-	}
+// ask sends a request to a connected phone and looks for it in the network when it is not where it was.
+func ask(ctx context.Context, store *Store, find finder, p Phone, method string, params any) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, answerTime)
 	defer cancel()
 	if err := reachable(ctx, p); err != nil {
@@ -146,7 +141,7 @@ func ask(ctx context.Context, store *Store, find finder, method string, params a
 			return nil, err
 		}
 		p.Address = address
-		store.change(p.Key, func(kept *Phone) { kept.Address = address })
+		store.change(p, func(kept *Phone) { kept.Address = address })
 	}
 	text, err := post(ctx, client(p.Certificate, nil), "https://"+p.Address+"/mcp", p.Key, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": method, "params": params,

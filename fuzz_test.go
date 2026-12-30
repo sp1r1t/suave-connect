@@ -45,8 +45,8 @@ func FuzzAnnouncement(f *testing.F) {
 
 // FuzzStoreFile: whatever stands in the key file, the helper says it is damaged or goes on.
 func FuzzStoreFile(f *testing.F) {
-	f.Add([]byte(`{"computer":"00112233445566778899aabbccddeeff","phone":{"address":"192.168.1.20:47392","certificate":"` + hex.EncodeToString(make([]byte, 32)) + `","key":"k"}}`))
-	f.Add([]byte(`{"phone":{"certificate":"abcd"}}`))
+	f.Add([]byte(`{"computer":"00112233445566778899aabbccddeeff","phones":[{"name":"a","address":"192.168.1.20:47392","certificate":"` + hex.EncodeToString(make([]byte, 32)) + `","key":"k","tools":[{"name":"x","inputSchema":{"properties":3}}]},{"name":"b","address":"192.168.1.21:47392","certificate":"` + hex.EncodeToString(bytes.Repeat([]byte{1}, 32)) + `","key":"l"}]}`))
+	f.Add([]byte(`{"phones":[{"name":"a","certificate":"abcd"}]}`))
 	f.Add([]byte(`{}`))
 	f.Add([]byte(``))
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -59,15 +59,22 @@ func FuzzStoreFile(f *testing.F) {
 			return
 		}
 		store.computer()
-		phone := store.phone()
-		if phone == nil {
+		phones := store.phones()
+		if len(phones) == 0 {
 			return
 		}
-		// Never the address from the file: the test must not reach into the network.
-		store.change(phone.Key, func(kept *Phone) { kept.Address = nowhere })
+		// Never an address from the file: the test must not reach into the network.
+		if err := store.update(func(kept *Kept) bool {
+			for i := range kept.Phones {
+				kept.Phones[i].Address = nowhere
+			}
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		ask(ctx, store, nobody, "tools/list", nil)
+		ask(ctx, store, nobody, store.phones()[0], "tools/list", nil)
 		var out bytes.Buffer
 		s := newServer(store, &out)
 		s.find = nobody
@@ -95,7 +102,7 @@ func FuzzPhoneAnswer(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.setPhone(Phone{Address: phone.address(), Certificate: certificate, Key: "k"}); err != nil {
+		if _, err := store.add(Phone{Name: "Mine", Address: phone.address(), Certificate: certificate, Key: "k"}); err != nil {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
@@ -117,7 +124,7 @@ func FuzzPhoneAnswer(f *testing.F) {
 				t.Fatalf("%s: an answer that cannot be sent: %v", r.Method, err)
 			}
 		}
-		if kept := store.phone(); kept == nil || kept.Key != "k" || kept.Certificate != certificate {
+		if kept := one(store); kept == nil || kept.Key != "k" || kept.Certificate != certificate {
 			t.Fatalf("an answer changed which phone is connected")
 		}
 	})
@@ -174,7 +181,7 @@ func FuzzCode(f *testing.F) {
 		defer cancel()
 		s.connect(ctx, nowhere, code)
 		s.connect(ctx, "", code)
-		if store.phone() != nil {
+		if one(store) != nil {
 			t.Fatalf("a phone is connected though nothing answered")
 		}
 	})
@@ -193,7 +200,7 @@ func FuzzOtherPhone(f *testing.F) {
 			t.Fatal(err)
 		}
 		certificate := hex.EncodeToString(bytes.Repeat([]byte{0xab}, 32))
-		if err := store.setPhone(Phone{Address: nowhere, Certificate: certificate, Key: "k"}); err != nil {
+		if _, err := store.add(Phone{Name: "Mine", Address: nowhere, Certificate: certificate, Key: "k"}); err != nil {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
@@ -203,7 +210,7 @@ func FuzzOtherPhone(f *testing.F) {
 		cancel()
 		s.connect(ctx, address, code)
 		s.finish(ctx)
-		kept := store.phone()
+		kept := one(store)
 		if kept == nil || kept.Key != "k" || kept.Certificate != certificate || kept.Address != nowhere {
 			t.Fatalf("the connected phone changed: %+v", kept)
 		}

@@ -127,7 +127,7 @@ func firstThatIs(ctx context.Context, certificate string, claims <-chan string) 
 			}
 			tried[address] = true
 			go func() {
-				if reachable(ctx, &Phone{Address: address, Certificate: certificate}) == nil {
+				if reachable(ctx, Phone{Address: address, Certificate: certificate}) == nil {
 					found <- address
 				}
 			}()

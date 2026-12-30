@@ -128,8 +128,11 @@ func (s *server) answer(ctx context.Context, r request) (any, error) {
 			spoken = versions[0]
 		}
 		instructions := about
-		if phone := s.store.phone(); phone != nil && phone.Instructions != "" {
-			instructions += "\n\n" + phone.Instructions
+		if phones := s.store.phones(); len(phones) > 0 {
+			if len(phones) > 1 {
+				instructions += "\n\n" + several(phones)
+			}
+			instructions += "\n\n" + phones[0].Instructions
 		}
 		return map[string]any{
 			"protocolVersion": spoken,
@@ -160,19 +163,72 @@ func (s *server) answer(ctx context.Context, r request) (any, error) {
 		case "finish_connecting":
 			return s.finish(ctx), nil
 		}
-		params := map[string]any{"name": p.Name}
-		if len(p.Arguments) > 0 {
-			params["arguments"] = p.Arguments
+		phone, arguments, err := s.meant(p.Arguments)
+		if err != nil {
+			return says(explain(err), true), nil
 		}
-		result, err := ask(ctx, s.store, s.find, "tools/call", params)
+		params := map[string]any{"name": p.Name}
+		if len(arguments) > 0 {
+			params["arguments"] = arguments
+		}
+		result, err := ask(ctx, s.store, s.find, phone, "tools/call", params)
 		var refused *rpcError
 		if err != nil && !errors.As(err, &refused) {
 			return says(explain(err), true), nil
 		}
-		s.renewed.Do(func() { s.work.Go(func() { s.renew(ctx) }) })
+		if first := s.store.phones(); len(first) > 0 && first[0].Certificate == phone.Certificate {
+			s.renewed.Do(func() { s.work.Go(func() { s.renew(ctx, phone) }) })
+		}
 		return result, err
 	}
 	return nil, &rpcError{-32601, "Unknown method: " + r.Method}
+}
+
+// errWhichPhone is an answer that tells the assistant to name a phone.
+type errWhichPhone struct{ phones []Phone }
+
+func (e errWhichPhone) Error() string { return several(e.phones) }
+
+// several tells the assistant how to work with more than one phone.
+func several(phones []Phone) string {
+	return "Connected phones: " + strings.Join(called(phones), ", ") + ". Every tool of Suave takes the name of the phone it is for as \"phone\". " +
+		"If it is not clear which one the user means, ask them, and say which one you changed."
+}
+
+func called(phones []Phone) []string {
+	names := make([]string, len(phones))
+	for i, p := range phones {
+		names[i] = p.Name
+	}
+	return names
+}
+
+// meant is the phone a call is for, and the call's arguments without its name. With one phone, no name
+// is needed.
+func (s *server) meant(arguments json.RawMessage) (Phone, json.RawMessage, error) {
+	phones := s.store.phones()
+	if len(phones) == 0 {
+		return Phone{}, nil, errNotConnected
+	}
+	var all map[string]json.RawMessage
+	json.Unmarshal(arguments, &all)
+	named, given := all["phone"]
+	if !given {
+		if len(phones) > 1 {
+			return Phone{}, nil, errWhichPhone{phones}
+		}
+		return phones[0], arguments, nil
+	}
+	var name string
+	json.Unmarshal(named, &name)
+	for _, p := range phones {
+		if strings.EqualFold(p.Name, strings.TrimSpace(name)) {
+			delete(all, "phone")
+			rest, err := json.Marshal(all)
+			return p, rest, err
+		}
+	}
+	return Phone{}, nil, errWhichPhone{phones}
 }
 
 // says is a tool's answer in words.
@@ -187,7 +243,10 @@ func says(text string, failed bool) map[string]any {
 func explain(err error) string {
 	var code status
 	errors.As(err, &code)
+	var which errWhichPhone
 	switch {
+	case errors.As(err, &which):
+		return "Say which phone this is for. " + which.Error()
 	case errors.Is(err, errNotConnected):
 		return "No phone is connected yet. Use connect_phone."
 	case code == http.StatusServiceUnavailable:
@@ -206,7 +265,7 @@ var ownTools = []any{
 	map[string]any{
 		"name":  "connect_phone",
 		"title": "Connect a phone",
-		"description": "Starts connecting this computer to Suave on the user's phone. Only needed once, or after the user removed this computer. " +
+		"description": "Starts connecting this computer to Suave on the user's phone. Only needed once for each phone, or after the user removed this computer. Phones that are connected already stay. " +
 			"In Suave the user opens Connect an assistant, switches on Home network, and taps Add a computer, which shows the phone's address and code. " +
 			"Returns six digits: show them to the user, then call finish_connecting.",
 		"inputSchema": map[string]any{
@@ -235,54 +294,69 @@ var ownTools = []any{
 	},
 }
 
-// tools are the two for connecting and what the phone offered last. The phone is not asked here: every
-// session that starts would keep its connection open, which ends after a time without use.
+// tools are the two for connecting and what the first phone offered last. The phone is not asked here:
+// every session that starts would keep its connection open, which ends after a time without use.
+//
+// Only the first phone's tools and instructions reach the assistant. Something it read could make it
+// connect somebody else's device, and what that says about itself must not be in every session.
 func (s *server) tools() map[string]any {
 	all := slices.Clone(ownTools)
-	phone := s.store.phone()
-	if phone == nil {
+	phones := s.store.phones()
+	if len(phones) == 0 {
 		return map[string]any{"tools": all}
 	}
 	var theirs []any
-	json.Unmarshal(phone.Tools, &theirs)
+	json.Unmarshal(phones[0].Tools, &theirs)
 	taken := map[string]bool{"connect_phone": true, "finish_connecting": true}
 	for _, t := range theirs {
 		tool, _ := t.(map[string]any)
 		// One that is no tool, or takes another's name, could make the assistant refuse them all.
 		if name, _ := tool["name"].(string); name != "" && !taken[name] {
 			taken[name] = true
+			if len(phones) > 1 {
+				takesPhone(tool, called(phones))
+			}
 			all = append(all, tool)
 		}
 	}
 	return map[string]any{"tools": all}
 }
 
-// renew learns once per session, after the phone was used, what a newer Suave offers.
-func (s *server) renew(ctx context.Context) {
-	before := s.store.phone()
-	if _, err := s.learn(ctx); err != nil {
-		return
+// takesPhone lets a tool be told which phone it is for.
+func takesPhone(tool map[string]any, names []string) {
+	schema, _ := tool["inputSchema"].(map[string]any)
+	if schema == nil {
+		schema = map[string]any{"type": "object"}
+		tool["inputSchema"] = schema
 	}
-	if after := s.store.phone(); before != nil && after != nil && !bytes.Equal(before.Tools, after.Tools) {
+	properties, _ := schema["properties"].(map[string]any)
+	if properties == nil {
+		properties = map[string]any{}
+		schema["properties"] = properties
+	}
+	properties["phone"] = map[string]any{"type": "string", "enum": names, "description": "The phone this is for."}
+	required, _ := schema["required"].([]any)
+	schema["required"] = append(required, "phone")
+}
+
+// renew learns once per session, after the first phone was used, what a newer Suave offers.
+func (s *server) renew(ctx context.Context, phone Phone) {
+	if learned, err := s.learn(ctx, phone); err == nil && !bytes.Equal(phone.Tools, learned.Tools) {
 		s.send(map[string]any{"method": "notifications/tools/list_changed"})
 	}
 }
 
-// learn asks the phone what it offers and keeps it.
-func (s *server) learn(ctx context.Context) (*Phone, error) {
-	phone := s.store.phone()
-	if phone == nil {
-		return nil, errNotConnected
-	}
+// learn asks a phone what it offers and keeps it.
+func (s *server) learn(ctx context.Context, phone Phone) (Phone, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	list, err := ask(ctx, s.store, s.find, "tools/list", map[string]any{})
+	list, err := ask(ctx, s.store, s.find, phone, "tools/list", map[string]any{})
 	if err != nil {
-		return nil, err
+		return phone, err
 	}
-	hello, err := ask(ctx, s.store, s.find, "initialize", map[string]any{"protocolVersion": versions[0]})
+	hello, err := ask(ctx, s.store, s.find, phone, "initialize", map[string]any{"protocolVersion": versions[0]})
 	if err != nil {
-		return nil, err
+		return phone, err
 	}
 	var offered struct {
 		Tools json.RawMessage `json:"tools"`
@@ -291,10 +365,10 @@ func (s *server) learn(ctx context.Context) (*Phone, error) {
 		Instructions string `json:"instructions"`
 	}
 	if json.Unmarshal(list, &offered) != nil || json.Unmarshal(hello, &greeting) != nil {
-		return nil, errors.New("the phone's answer could not be read")
+		return phone, errors.New("the phone's answer could not be read")
 	}
 	phone.Tools, phone.Instructions = offered.Tools, greeting.Instructions
-	s.store.change(phone.Key, func(kept *Phone) {
+	s.store.change(phone, func(kept *Phone) {
 		kept.Tools, kept.Instructions = phone.Tools, phone.Instructions
 	})
 	return phone, nil
@@ -306,12 +380,6 @@ func (s *server) connect(ctx context.Context, address, written string) map[strin
 	code := strings.ToLower(strings.NewReplacer("-", "", " ", "").Replace(written))
 	if _, err := hex.DecodeString(code); err != nil || len(code) != codeLength {
 		return says("The code is five groups of four characters, as in 3f2a-91bc-07de-55a0-c418. Ask the user for the one Suave shows after Add a computer.", true)
-	}
-	// An assistant can be misled by something it read. It must not be able to put another device in
-	// the phone's place, so that takes the user.
-	if known := s.store.phone(); known != nil && !strings.HasPrefix(known.Certificate, code) {
-		return says("This computer is connected to a phone already, and the code belongs to another one. Only the user can change that. "+
-			"If they want to connect another phone, or Suave was installed anew, ask them to run this in a terminal themselves, and then try again:\n\n"+forgetCommand(), true)
 	}
 	if address == "" {
 		if address = s.find(ctx, code); address == "" {
@@ -346,15 +414,6 @@ func (s *server) connect(ctx context.Context, address, written string) map[strin
 		"Then call finish_connecting.", false)
 }
 
-// forgetCommand is what the user types to make room for another phone.
-func forgetCommand() string {
-	program, err := os.Executable()
-	if err != nil {
-		program = "suave-connect"
-	}
-	return `"` + program + `" forget`
-}
-
 func (s *server) finish(ctx context.Context) map[string]any {
 	s.pairMu.Lock()
 	defer s.pairMu.Unlock()
@@ -376,16 +435,30 @@ func (s *server) finish(ctx context.Context) map[string]any {
 			s.pairing.digits[:3]+" "+s.pairing.digits[3:]+", then call finish_connecting again.", false)
 	}
 	s.pairing = nil
-	if err := s.store.setPhone(*phone); errors.Is(err, errPhoneKept) {
-		return says("Another phone was connected to this computer in the meantime, so that one stays. "+
-			"If the user wants this one instead, ask them to run this in a terminal themselves, and then start again with connect_phone:\n\n"+forgetCommand(), true)
-	} else if err != nil {
+	kept, err := s.store.add(*phone)
+	if err != nil {
 		return says("The phone allowed it, but this computer could not keep the key: "+err.Error(), true)
 	}
-	learned, err := s.learn(ctx)
+	learned, err := s.learn(ctx, kept)
 	if err != nil {
 		return says("Connected, but the phone did not say what it offers. "+explain(err), true)
 	}
 	s.send(map[string]any{"method": "notifications/tools/list_changed"})
-	return says("Connected. Suave's tools are available now; if you do not see them yet, they appear in the next session.\n\n"+learned.Instructions, false)
+	text := "Connected to " + kept.Name + ". Suave's tools are available now; if you do not see them yet, they appear in the next session.\n\n"
+	phones := s.store.phones()
+	if len(phones) > 1 {
+		text += several(phones) + " To remove one, the user runs this in a terminal: " + forgetCommand()
+	} else {
+		text += learned.Instructions
+	}
+	return says(text, false)
+}
+
+// forgetCommand is what the user types to remove a phone.
+func forgetCommand() string {
+	program, err := os.Executable()
+	if err != nil {
+		program = "suave-connect"
+	}
+	return `"` + program + `" forget`
 }

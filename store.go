@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,12 +21,17 @@ import (
 type Kept struct {
 	// Computer is what this computer calls itself for good.
 	Computer string `json:"computer"`
-	Phone    *Phone `json:"phone,omitempty"`
+	// Phones are in the order they were connected. What the first one says about itself reaches every
+	// assistant; the others are only asked when the assistant names them, see tools.
+	Phones []Phone `json:"phones,omitempty"`
 }
 
-// Phone is the one this computer was let in by.
+// Phone is one that let this computer in.
 type Phone struct {
-	Address string `json:"address"`
+	// Name is what the phone calls itself, and different for each.
+	Name    string    `json:"name"`
+	Since   time.Time `json:"since"`
+	Address string    `json:"address"`
 	// Certificate is the SHA-256 of the certificate the user compared the digits for.
 	Certificate string `json:"certificate"`
 	Key         string `json:"key"`
@@ -61,18 +69,19 @@ func openStoreAt(path string) (*Store, error) {
 }
 
 // read takes over what the file holds; without a file, nothing is known yet. A damaged one says nothing:
-// what this program knew before still holds, and one that starts now lets the user connect the phone again.
+// what this program knew before still holds, and one that starts now lets the user connect the phones again.
 func (s *Store) read() error {
 	data, err := os.ReadFile(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
-		s.kept.Phone = nil
+		s.kept.Phones = nil
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 	var kept Kept
-	if json.Unmarshal(data, &kept) == nil && (kept.Phone == nil || isCertificate(kept.Phone.Certificate)) {
+	damaged := func(p Phone) bool { return p.Name == "" || !isCertificate(p.Certificate) }
+	if json.Unmarshal(data, &kept) == nil && !slices.ContainsFunc(kept.Phones, damaged) {
 		s.kept = kept
 	}
 	return nil
@@ -132,55 +141,65 @@ func (s *Store) computer() string {
 	return s.kept.Computer
 }
 
-// phone is a copy, or nil before the first connection.
-func (s *Store) phone() *Phone {
+// phones are copies, in the order they were connected.
+func (s *Store) phones() []Phone {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Unreadable just now, what was known before still holds.
 	_ = s.read()
-	if s.kept.Phone == nil {
-		return nil
-	}
-	p := *s.kept.Phone
-	return &p
+	return slices.Clone(s.kept.Phones)
 }
 
-var errPhoneKept = errors.New("another phone is connected")
-
-// setPhone keeps the phone that was just connected. It never takes the place of another one: only
-// forget makes room, and that is the user's.
-func (s *Store) setPhone(p Phone) error {
-	other := false
+// add keeps the phone that was just connected and returns it with the name it has here. It takes the
+// place of itself only: one with another certificate is another phone, whatever it calls itself.
+func (s *Store) add(p Phone) (Phone, error) {
 	err := s.update(func(kept *Kept) bool {
-		other = kept.Phone != nil && kept.Phone.Certificate != p.Certificate
-		if !other {
-			kept.Phone = &p
+		for i, known := range kept.Phones {
+			if known.Certificate == p.Certificate {
+				p.Name = known.Name
+				kept.Phones[i] = p
+				return true
+			}
 		}
-		return !other
+		p.Name = unlike(kept.Phones, p.Name)
+		kept.Phones = append(kept.Phones, p)
+		return true
 	})
-	if err == nil && other {
-		return errPhoneKept
-	}
-	return err
+	return p, err
 }
 
-// forget makes room for another phone.
-func (s *Store) forget() error {
+// unlike is the name, with a number if a phone has it already.
+func unlike(phones []Phone, name string) string {
+	for n := 1; ; n++ {
+		next := name
+		if n > 1 {
+			next = fmt.Sprintf("%s (%d)", name, n)
+		}
+		if !slices.ContainsFunc(phones, func(p Phone) bool { return strings.EqualFold(p.Name, next) }) {
+			return next
+		}
+	}
+}
+
+// forget removes the phone with this certificate. Only the user does that.
+func (s *Store) forget(certificate string) error {
 	return s.update(func(kept *Kept) bool {
-		kept.Phone = nil
+		kept.Phones = slices.DeleteFunc(kept.Phones, func(p Phone) bool { return p.Certificate == certificate })
 		return true
 	})
 }
 
-// change edits the phone with this key; another one that was connected meanwhile stays as it is.
-func (s *Store) change(key string, edit func(*Phone)) {
+// change edits this phone, unless it was forgotten or connected anew meanwhile.
+func (s *Store) change(phone Phone, edit func(*Phone)) {
 	// What could not be written is learned from the phone again next time.
 	_ = s.update(func(kept *Kept) bool {
-		if kept.Phone == nil || kept.Phone.Key != key {
-			return false
+		for i := range kept.Phones {
+			if p := &kept.Phones[i]; p.Certificate == phone.Certificate && p.Key == phone.Key {
+				edit(p)
+				return true
+			}
 		}
-		edit(kept.Phone)
-		return true
+		return false
 	})
 }
 
